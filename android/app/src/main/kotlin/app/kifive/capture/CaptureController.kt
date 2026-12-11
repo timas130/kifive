@@ -1,6 +1,7 @@
 package app.kifive.capture
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.graphics.SurfaceTexture
 import android.media.ImageReader
 import android.os.Build
@@ -92,6 +93,8 @@ data class UiState(
     val hubModels: List<ModelMeta> = emptyList(),
     val cameraOptions: List<Pair<String, String>> = emptyList(),
     val message: String? = null,
+    /** The APK is debuggable (slow Kotlin on ART): shown as a warning. */
+    val debugBuild: Boolean = false,
 )
 
 /**
@@ -137,6 +140,16 @@ class CaptureController(private val context: Context, val settings: AppSettings)
     @Volatile private var previewVisible = false
     @Volatile private var thermalStatus = PowerManager.THERMAL_STATUS_NONE
     @Volatile private var lastResolveMs = 0L
+
+    /** This APK is debuggable: ART runs the app's Kotlin code much slower (no inlining, more interpretation). */
+    val debuggable: Boolean = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
+    /** `PowerManager.isSustainedPerformanceModeSupported` (constant per device / release). */
+    val sustainedPerformanceSupported: Boolean =
+        context.getSystemService(PowerManager::class.java)?.isSustainedPerformanceModeSupported == true
+
+    /** Set by the activity: its window currently requests sustained performance mode. */
+    @Volatile var sustainedPerformanceActive = false
     private var modelJob: Job? = null
     private var identifyJob: Job? = null
     private var persistedFocus: Float? = settings.current.focusLockDiopters
@@ -211,7 +224,7 @@ class CaptureController(private val context: Context, val settings: AppSettings)
         processor.start()
         scope.launch { tickLoop() }
         val s = settings.current
-        _ui.update { it.copy(cameraOptions = camera.listCameras()) }
+        _ui.update { it.copy(cameraOptions = camera.listCameras(), debugBuild = debuggable) }
         if (s.autoConnect && s.hubHost.isNotBlank()) connectManual(s.hubHost) else discovery.start()
         reloadModel()
     }
@@ -717,15 +730,26 @@ class CaptureController(private val context: Context, val settings: AppSettings)
             model = ModelStatus(
                 id = m.id.ifEmpty { s.modelId }, layoutId = m.layoutId, backend = m.backend, loaded = m.loaded,
                 error = (m.fallbackReason ?: m.message.takeIf { it.startsWith("error") })?.take(200), precision = m.precision,
+                detail = m.detail?.take(160),
             ),
             stats = PhoneStats(
-                fps = round1(st.processedFps), inferMs = round1(st.inferMs), detMs = round1(st.detMs), dropped = st.dropped,
-                batteryPct = dev?.batteryPct, batteryTempC = dev?.batteryTempC, thermalStatus = dev?.thermalStatus, charging = dev?.charging,
+                fps = round1(st.processedFps), inferMs = round1(st.inferMs) ?: 0.0, detMs = round1(st.detMs) ?: 0.0,
+                dropped = st.dropped, batteryPct = dev?.batteryPct, batteryTempC = dev?.batteryTempC,
+                thermalStatus = dev?.thermalStatus, charging = dev?.charging,
+                cameraFps = round1(st.cameraFps), frameMs = round1(st.frameMs), copyMs = round2(st.copyMs),
+                sampleMs = round1(st.sampleMs), poseMs = round1(st.poseMs), decodeMs = round2(st.decodeMs),
+                detInputMs = round1(st.detInputMs), detRunMs = round1(st.detRunMs), detPerS = round1(st.detPerS),
+                intervalP50Ms = round1(st.intervalP50Ms), intervalP90Ms = round1(st.intervalP90Ms),
+                intervalMaxMs = round1(st.intervalMaxMs), powerSave = dev?.powerSave,
+                sustainedPerf = sustainedPerformanceActive, debuggable = debuggable, thermalHeadroom = dev?.thermalHeadroom,
             ),
         )
     }
 
-    private fun round1(v: Double) = Math.round(v * 10) / 10.0
+    /** One decimal; null for NaN (no sample yet: the key is omitted = unknown). */
+    private fun round1(v: Double): Double? = if (v.isFinite()) Math.round(v * 10) / 10.0 else null
+
+    private fun round2(v: Double): Double? = if (v.isFinite()) Math.round(v * 100) / 100.0 else null
 
     @Volatile private var uploadUrlCache: Triple<String, String, String>? = null
 

@@ -10,6 +10,7 @@ import android.system.Os
 import android.util.Log
 import app.kifive.capture.BackendPref
 import app.kifive.capture.BuildConfig
+import app.kifive.capture.core.pose.FrameSchedule
 import java.io.File
 import ai.onnxruntime.qnnpluginep.getEpName as qnnEpName
 import ai.onnxruntime.qnnpluginep.getLibraryPath as qnnLibraryPath
@@ -53,26 +54,33 @@ class OrtSessions(private val context: Context) {
      * Pose-model session according to [pref]: AUTO = QNN, falling back to CPU; QNN = QNN only
      * (throws when unavailable); CPU = CPU only.
      */
-    fun createPose(modelFile: File, modelKey: String, pref: BackendPref, perfMode: String): Created {
-        if (pref == BackendPref.CPU) return createCpu(modelFile, null)
+    fun createPose(modelFile: File, modelKey: String, pref: BackendPref, perfMode: String, fp32: Boolean = true): Created {
+        if (pref == BackendPref.CPU) return createCpu(modelFile, null, cpuThreads())
         try {
-            return createQnn(modelFile, modelKey, perfMode)
+            return createQnn(modelFile, modelKey, perfMode, fp32)
         } catch (e: Throwable) {
             val reason = describe(e)
             Log.w(TAG, "QNN session failed for ${modelFile.name}: $reason", e)
             if (pref == BackendPref.QNN) throw QnnUnavailableException("QNN HTP unavailable: $reason", e)
-            return createCpu(modelFile, reason)
+            return createCpu(modelFile, reason, cpuThreads())
         }
     }
 
-    /** Detector session: always CPU (XNNPACK); its NMS tail has data-dependent shapes. */
-    fun createDetector(modelFile: File): Created = createCpu(modelFile, null)
+    /**
+     * Detector session: always CPU (XNNPACK); its NMS tail has data-dependent shapes. It runs on
+     * its own thread and never delays a frame, so it gets [FrameSchedule.DETECTOR_THREADS]
+     * threads, leaving the other cores to the processing, camera and network threads.
+     */
+    fun createDetector(modelFile: File): Created = createCpu(modelFile, null, FrameSchedule.DETECTOR_THREADS)
+
+    /** CPU threads for a pose model on the CPU (it runs on the processing thread, per frame). */
+    private fun cpuThreads(): Int = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
 
     // ---------------------------------------------------------------------------------------
     // QNN HTP
     // ---------------------------------------------------------------------------------------
 
-    private fun createQnn(modelFile: File, modelKey: String, perfMode: String): Created {
+    private fun createQnn(modelFile: File, modelKey: String, perfMode: String, fp32: Boolean): Created {
         if (!SocInfo.mayHaveQnnNpu) throw QnnUnavailableException("not a Qualcomm SoC (${SocInfo.socManufacturer})")
         Ort.ensureQnnRegistered(nativeLibDir)
         val devices = env.epDevices.filter {
@@ -82,11 +90,15 @@ class OrtSessions(private val context: Context) {
 
         val backendPath = File(nativeLibDir, "libQnnHtp.so")
         if (!backendPath.isFile) throw QnnUnavailableException("libQnnHtp.so not extracted to $nativeLibDir")
-        val providerOptions = mapOf(
-            "backend_path" to backendPath.absolutePath,
-            "htp_performance_mode" to perfMode,
-            "htp_graph_finalization_optimization_mode" to "3",
-        )
+        val providerOptions = buildMap {
+            put("backend_path", backendPath.absolutePath)
+            // applied per calling thread on its first run (the processing thread), research 2.5
+            put("htp_performance_mode", perfMode)
+            put("htp_graph_finalization_optimization_mode", "3")
+            // fp32 graphs as fp16 on the HTP. Plugin docs: with QAIRT >= 2.35 (we ship 2.53) the
+            // HTP uses fp16 for float ops regardless of this option; explicit for older runtimes.
+            if (fp32) put("enable_htp_fp16_precision", "1")
+        }
 
         fun options(): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
             addExecutionProvider(devices, providerOptions)
@@ -136,8 +148,7 @@ class OrtSessions(private val context: Context) {
     // CPU (XNNPACK, else default CPU EP)
     // ---------------------------------------------------------------------------------------
 
-    private fun createCpu(modelFile: File, fallbackReason: String?): Created {
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+    private fun createCpu(modelFile: File, fallbackReason: String?, threads: Int): Created {
         try {
             val so = OrtSession.SessionOptions().apply {
                 addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))

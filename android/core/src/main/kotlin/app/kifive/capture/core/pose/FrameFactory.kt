@@ -38,10 +38,12 @@ object FrameFactory {
 
     /**
      * FRAME for one processed camera frame. Without a person (or [result] == null) all
-     * keypoints, the score and the box are zero and flags bit0 is clear.
+     * keypoints, the score and the box are zero and flags bit0 is clear. `infer_time` is the
+     * result's [Pose2DResult.inferMs] plus [extraMs] (e.g. the copy of the camera planes).
      */
     fun build(
         deviceId: Long, frameSeq: Long, layoutId: Int, numKpts: Int, info: CaptureInfo, result: Pose2DResult?,
+        extraMs: Double = 0.0,
     ): FramePacket {
         val r = result?.takeIf { it.person }
         val k = r?.keypoints?.copyOf(3 * numKpts) ?: DoubleArray(3 * numKpts)
@@ -54,7 +56,7 @@ object FrameFactory {
             imageW = info.imageW,
             imageH = info.imageH,
             layoutId = layoutId,
-            inferTimeMs = result?.inferMs ?: 0.0,
+            inferTimeMs = (result?.inferMs ?: 0.0) + extraMs,
             personScore = r?.score ?: 0.0,
             bbox = r?.bbox?.copyOf() ?: DoubleArray(4),
             flags = flags(result, info),

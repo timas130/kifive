@@ -195,6 +195,8 @@ _CAMERA_FIELDS: dict[str, Callable[[Any], Any]] = {
     "camera_id": _str, "width": _int, "height": _int, "fps": _num, "timestamp_source": _str,
     "sensor_orientation": _int, "upright_rotation_deg": _num, "focus_locked": _bool, "exposure_locked": _bool,
     "exposure_ns": _int, "iso": _int}
+#: STATUS ``stats`` keys with per-stage timings (ms) that newer phone apps report; all optional.
+_TIMING_KEYS = ("det_ms", "pose_ms", "sample_ms", "decode_ms", "frame_interval_ms")
 _MODEL_FIELDS: dict[str, Callable[[Any], Any]] = {"id": _str, "layout_id": _int, "backend": _str, "loaded": _bool,
                                                   "precision": _str, "error": _str}
 
@@ -351,6 +353,9 @@ class Phone:
             "battery_temp_c": _num(st.get("battery_temp_c")),
             "thermal_status": _int(st.get("thermal_status")),
             "charging": _bool(st.get("charging")),
+            "power_save": _bool(st.get("power_save")),
+            # optional per-stage timings of the phone's pipeline (newer apps; None = not reported)
+            "timings_ms": {k: _num(st.get(k)) for k in _TIMING_KEYS},
             "ts_converted": None if self.last_frame is None else self.last_frame.ts_converted,
             "frames": self.frames,
             "frames_no_clock": self.frames_no_clock,

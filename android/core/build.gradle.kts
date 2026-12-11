@@ -30,6 +30,8 @@ dependencies {
 val testVectorDir = rootProject.layout.projectDirectory.dir("../protocol/testvectors")
 val modelDir = providers.environmentVariable("KIFIVE_MODEL_DIR").orElse("")
 val detModel = providers.environmentVariable("KIFIVE_DET_MODEL").orElse("")
+// Opt-in desktop timings of the per-frame CPU work (PerfBenchmarkTest): KIFIVE_BENCH=1.
+val bench = providers.environmentVariable("KIFIVE_BENCH").orElse("")
 
 tasks.test {
     useJUnitPlatform()
@@ -42,6 +44,9 @@ tasks.test {
     inputs.property("kifiveDetModel", detModel)
     environment("KIFIVE_MODEL_DIR", modelDir.get())
     environment("KIFIVE_DET_MODEL", detModel.get())
+    inputs.property("kifiveBench", bench)
+    environment("KIFIVE_BENCH", bench.get())
+    if (bench.get() == "xint") jvmArgs("-Xint")
     maxHeapSize = "2g"
     testLogging {
         events("passed", "skipped", "failed")

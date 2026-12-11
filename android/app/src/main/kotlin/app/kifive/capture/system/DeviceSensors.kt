@@ -11,6 +11,7 @@ import android.os.BatteryManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import app.kifive.capture.core.camera.UprightEstimator
 
@@ -76,12 +77,26 @@ class UprightSensor(context: Context) : SensorEventListener {
     }
 }
 
-/** Battery and thermal state for STATUS and the UI. */
+/** Battery, power-saving and thermal state for STATUS and the UI. */
 class DeviceStatus(private val context: Context) {
-    data class Snapshot(val batteryPct: Int?, val batteryTempC: Double?, val charging: Boolean?, val thermalStatus: Int)
+    data class Snapshot(
+        val batteryPct: Int?,
+        val batteryTempC: Double?,
+        val charging: Boolean?,
+        val thermalStatus: Int,
+        /** Battery saver is on (`PowerManager.isPowerSaveMode`): the system throttles CPU / GPU. */
+        val powerSave: Boolean = false,
+        /** `PowerManager.getThermalHeadroom(10)`: 1.0 = severe throttling; null when unsupported. */
+        val thermalHeadroom: Double? = null,
+    ) {
+        /** Low and not charging: some vendors throttle hard near empty (and battery saver may start). */
+        val lowBattery: Boolean get() = (batteryPct ?: 100) <= LOW_BATTERY_PCT && charging != true
+    }
 
     private val pm = context.getSystemService(PowerManager::class.java)
     private val bm = context.getSystemService(BatteryManager::class.java)
+    private var headroomAtMs = 0L
+    private var headroom: Double? = null
 
     fun read(): Snapshot {
         val intent: Intent? = ContextCompat.registerReceiver(
@@ -93,10 +108,24 @@ class DeviceStatus(private val context: Context) {
         val temp = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)?.takeIf { it != Int.MIN_VALUE }?.let { it / 10.0 }
         val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1) ?: -1
         val charging = if (plugged >= 0) plugged != 0 else bm?.isCharging
-        return Snapshot(pct, temp, charging, pm?.currentThermalStatus ?: 0)
+        return Snapshot(pct, temp, charging, pm?.currentThermalStatus ?: 0, pm?.isPowerSaveMode == true, thermalHeadroom())
+    }
+
+    /** At most every [HEADROOM_INTERVAL_MS] (more frequent calls may return NaN); null when unsupported. */
+    private fun thermalHeadroom(): Double? {
+        val now = SystemClock.elapsedRealtime()
+        if (now - headroomAtMs >= HEADROOM_INTERVAL_MS) {
+            headroomAtMs = now
+            val h = pm?.getThermalHeadroom(10)
+            headroom = h?.takeIf { it.isFinite() }?.let { Math.round(it * 100) / 100.0 }
+        }
+        return headroom
     }
 
     companion object {
+        const val LOW_BATTERY_PCT = 15
+        private const val HEADROOM_INTERVAL_MS = 2000L
+
         fun thermalLabel(s: Int): String = when (s) {
             PowerManager.THERMAL_STATUS_NONE -> "ok"
             PowerManager.THERMAL_STATUS_LIGHT -> "light"

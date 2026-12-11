@@ -218,19 +218,28 @@ def test_frame_buffer_interpolation_hold_and_order():
     np.testing.assert_allclose(out[:, :2], [[15.0, 0.0], [0.0, 15.0]], atol=1e-4)
     np.testing.assert_allclose(out[:, 2], [0.9, 0.6], atol=1e-6)    # min(conf0, conf1)
     out, info = b.sample(t0 + 3 * 16_666_667 + 10_000_000)          # after the newest: hold
-    assert info.mode == "hold"
+    assert info.mode == "hold" and not info.stale
     np.testing.assert_allclose(out[:, 2], np.array([0.9, 0.8]) * 0.7, atol=1e-6)
-    out, info = b.sample(t0 + 3 * 16_666_667 + 20_000_000)          # > 1 frame after: nothing
+    # beyond one frame: a stale hold whose confidence decays (x 0.7 -> x 0.35 at 2.5 frames)
+    out, info = b.sample(t0 + 3 * 16_666_667 + 20_000_000)
+    a = (20_000_000 - 16_666_667) / (2.5 * 16_666_667 - 16_666_667)
+    assert info.mode == "hold" and info.stale and info.conf_factor == pytest.approx(0.7 * (1 - 0.5 * a))
+    np.testing.assert_allclose(out[:, 2], np.array([0.9, 0.8]) * 0.7 * (1 - 0.5 * a), atol=1e-6)
+    out, info = b.sample(t0 + 3 * 16_666_667 + 42_000_000)          # > 2.5 frames after: nothing
     assert out is None and info.mode == "none"
     out, info = b.sample(t0 - 1)                                     # before the oldest
     assert out is None
-    # gap > 2.5 frames: no interpolation across it, hold of f0 only within one frame
+    # a regular phone: interpolation across up to 3.5 frames (two lost frames), not across 4
     b2 = FrameBuffer(1)
-    for k in list(range(8)) + [11]:                                  # frames 8..10 lost
+    for k in list(range(40)) + [43, 46]:                             # frames 40..42 and 44, 45 lost
         b2.push(16_666_667 * k, np.array([[k, 0, 1]], np.float32), 0)
-    assert b2.fps == pytest.approx(60.0, rel=1e-3)
-    assert b2.sample(16_666_667 * 9)[0] is None                      # gap of 4 frames > 2.5
-    assert b2.sample(16_666_667 * 7 + 5_000_000)[1].mode == "hold"
+    assert b2.fps == pytest.approx(60.0, rel=1e-3) and b2.interval_hi_ns == pytest.approx(16_666_667, rel=1e-3)
+    out, info = b2.sample(16_666_667 * 45)                           # gap 43 -> 46 of 3 frames
+    assert info.mode == "interp" and out[0, 0] == pytest.approx(45.0, abs=1e-3)
+    out, info = b2.sample(16_666_667 * 41)                           # gap 39 -> 43 of 4 frames > 3.5
+    assert info.mode == "hold" and info.stale                        # 2 frames after frame 39: held
+    assert b2.sample(16_666_667 * 42)[0] is None                     # 3 frames after frame 39: nothing
+    assert b2.sample(16_666_667 * 39 + 5_000_000)[1].mode == "hold"
     out, info = b2.sample(16_666_667 * 6 + 8_333_333)
     assert info.mode == "interp" and out[0, 0] == pytest.approx(6.5, abs=1e-3)
     assert b2.latency_percentile(90) is not None

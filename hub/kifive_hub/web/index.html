@@ -42,9 +42,10 @@
     <section class="card" id="engine-card">
       <h2>Engine</h2>
       <div class="kv" id="engine-stats"></div>
-      <div class="row" title="Adaptive: p90 capture-to-arrival latency + one frame interval + 5 ms, over the phones that contribute"><span class="lbl">Delay</span>
+      <div id="engine-warnings"></div>
+      <div class="row" title="Adaptive: p90 capture-to-arrival latency + p90 frame interval + 5 ms, over the phones that contribute, at most engine.delay_max_ms"><span class="lbl">Delay</span>
         <label class="small"><input type="checkbox" id="delay-auto" checked> adaptive</label>
-        <input type="range" id="delay-ms" min="10" max="150" step="1" value="40"><span id="delay-val" class="mono small"></span></div>
+        <input type="range" id="delay-ms" min="10" max="400" step="1" value="40"><span id="delay-val" class="mono small"></span></div>
       <div class="row"><span class="lbl">Filter strength</span>
         <input type="range" id="filter" min="-2" max="2" step="0.05" value="0"><span id="filter-val" class="mono small"></span></div>
       <div class="row"><span class="lbl">Proportions</span>

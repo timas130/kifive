@@ -25,8 +25,9 @@ import kotlin.math.roundToInt
  * a frame costs one bulk `put` of the input and two bulk `get`s of the SimCC maps. If a pinned
  * run fails (not verified on every device), the runner switches to ORT-allocated outputs.
  *
- * Must be used from a single thread (the processing thread): the QNN HTP backend applies its
- * power configuration per calling thread.
+ * Threads: [runPose] only from the processing thread (the QNN HTP backend applies its power
+ * configuration per calling thread); [runDetector] from the detector thread (its own input
+ * tensor, buffers and run options), concurrently with [runPose]. [close] only when neither runs.
  */
 class OrtModelRunner private constructor(
     override val meta: ModelMeta,
@@ -37,7 +38,7 @@ class OrtModelRunner private constructor(
     override val hasDetector: Boolean get() = det != null && meta.det != null
     override val backend: String get() = pose.backend
 
-    /** e.g. "QNN HTP SM8650 (HTP v75), cached context; det CPU (XNNPACK, 4 threads)". */
+    /** e.g. "QNN HTP SM8650 (HTP v75), cached context; det CPU (XNNPACK, 2 threads)". */
     val detail: String get() = pose.detail + (det?.let { "; det ${it.detail}" } ?: "; no detector")
     val fallbackReason: String? get() = pose.fallbackReason
 
@@ -69,6 +70,11 @@ class OrtModelRunner private constructor(
 
     private val detIn: FloatBuffer?
     private val detInTensor: OnnxTensor?
+    private val detInputs: Map<String, OnnxTensor>?
+    private val detOutDets: String?
+    private val detOutLabels: String?
+    private val detOutNames: Set<String>?
+    private val detRunOptions = OrtSession.RunOptions()
     private var detDets = FloatArray(5 * 100)
     private var detLabels = LongArray(100)
 
@@ -78,9 +84,18 @@ class OrtModelRunner private constructor(
         if (det != null && d != null) {
             detIn = direct(3 * d.inputW * d.inputH)
             detInTensor = OnnxTensor.createTensor(env, detIn, longArrayOf(1, 3, d.inputH.toLong(), d.inputW.toLong()))
+            detInputs = mapOf(det.session.inputNames.first() to detInTensor)
+            val names = det.session.outputNames.toList()
+            detOutDets = if ("dets" in names) "dets" else names[0]
+            detOutLabels = if ("labels" in names) "labels" else names[1]
+            detOutNames = setOf(detOutDets, detOutLabels)
         } else {
             detIn = null
             detInTensor = null
+            detInputs = null
+            detOutDets = null
+            detOutLabels = null
+            detOutNames = null
         }
     }
 
@@ -131,10 +146,9 @@ class OrtModelRunner private constructor(
         buf.rewind()
         buf.put(input, 0, buf.capacity())
         buf.rewind()
-        val names = s.outputNames.toList()
-        val dn = if ("dets" in names) "dets" else names[0]
-        val ln = if ("labels" in names) "labels" else names[1]
-        s.run(mapOf(s.inputNames.first() to detInTensor!!), setOf(dn, ln), runOptions).use { r ->
+        val dn = detOutDets!!
+        val ln = detOutLabels!!
+        s.run(detInputs!!, detOutNames!!, detRunOptions).use { r ->
             val dt = r.get(dn).get() as OnnxTensor
             val lt = r.get(ln).get() as OnnxTensor
             val shape = dt.info.shape
@@ -153,7 +167,7 @@ class OrtModelRunner private constructor(
 
     override fun close() {
         try {
-            inTensor.close(); xTensor.close(); yTensor.close(); detInTensor?.close(); runOptions.close()
+            inTensor.close(); xTensor.close(); yTensor.close(); detInTensor?.close(); runOptions.close(); detRunOptions.close()
         } finally {
             pose.session.close()
             det?.session?.close()
@@ -171,7 +185,7 @@ class OrtModelRunner private constructor(
         ): OrtModelRunner {
             val poseFile = File(dir, meta.pose.file)
             require(poseFile.isFile) { "missing ${poseFile.path}" }
-            val pose = sessions.createPose(poseFile, modelKey, pref, perfMode)
+            val pose = sessions.createPose(poseFile, modelKey, pref, perfMode, fp32 = !meta.isQuantized)
             var det: OrtSessions.Created? = null
             try {
                 val detFile = meta.det?.let { File(dir, it.file) }

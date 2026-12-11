@@ -15,6 +15,19 @@ object FrameSchedule {
     const val HOT_MODEL_INTERVAL_MS = 66L
 
     /**
+     * [PipelineConfig.holdBoxMs] on the phone: when the tracker loses the person, the pose model
+     * keeps running on the last box for at most this long while the asynchronous detector decides.
+     */
+    const val HOLD_BOX_MS = 300L
+
+    /**
+     * XNNPACK threads of the CPU person detector. It runs on its own thread and never delays a
+     * frame, so it does not need all cores (desktop ORT, YOLOX-tiny 416: 52 ms on 1 thread,
+     * 37 ms on 2, 28 ms on 4); fewer threads leave the cores to the processing and camera threads.
+     */
+    const val DETECTOR_THREADS = 2
+
+    /**
      * Run detector + pose model: always in track mode, never in calibrate mode; in preview mode
      * when [localPreview] is on (the hub's previews show the FRAME keypoints); in idle mode only
      * while the phone's own preview is on screen ([previewVisible]) and [localPreview] is on.

@@ -72,6 +72,11 @@ data class Settings(
      * as FRAMEs) and in idle mode while the preview is on screen (keypoint overlay).
      */
     val localPreview: Boolean,
+    /**
+     * Request `Window.setSustainedPerformanceMode` while the app is on screen (where the device
+     * supports it): a lower but steady performance level instead of boost-then-throttle.
+     */
+    val sustainedPerformance: Boolean = false,
 ) {
     val deviceIdHex: String get() = DeviceId.toHex(deviceId)
 }
@@ -121,6 +126,7 @@ class AppSettings(context: Context) {
             focusLockDiopters = if (prefs.contains("focus_lock")) prefs.getFloat("focus_lock", 0f) else null,
             autoLockFocus = prefs.getBoolean("auto_lock_focus", true),
             localPreview = prefs.getBoolean("local_preview", true),
+            sustainedPerformance = prefs.getBoolean("sustained_performance", false),
         )
     }
 
@@ -149,6 +155,7 @@ class AppSettings(context: Context) {
             if (s.focusLockDiopters != null) putFloat("focus_lock", s.focusLockDiopters) else remove("focus_lock")
             putBoolean("auto_lock_focus", s.autoLockFocus)
             putBoolean("local_preview", s.localPreview)
+            putBoolean("sustained_performance", s.sustainedPerformance)
         }
     }
 

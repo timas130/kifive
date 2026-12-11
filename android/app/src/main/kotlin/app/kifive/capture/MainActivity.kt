@@ -12,6 +12,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import app.kifive.capture.ui.KiFiveRoot
 import app.kifive.capture.ui.KiFiveTheme
 
@@ -60,6 +66,18 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (savedInstanceState == null) requestPermissions()
+        // Window.setSustainedPerformanceMode follows the setting (only where the device supports it)
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                controller.settings.flow.map { it.sustainedPerformance }.distinctUntilChanged().collect { applySustainedPerformance(it) }
+            }
+        }
+    }
+
+    private fun applySustainedPerformance(on: Boolean) {
+        val active = on && controller.sustainedPerformanceSupported
+        window.setSustainedPerformanceMode(active)
+        controller.sustainedPerformanceActive = active
     }
 
     override fun onStart() {
@@ -73,6 +91,8 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         started = false
         controller.onActivityStop()
+        // the window's request ends when it is not visible
+        controller.sustainedPerformanceActive = false
         super.onStop()
     }
 

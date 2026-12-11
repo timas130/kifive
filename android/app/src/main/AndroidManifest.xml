@@ -31,6 +31,10 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.KiFive">
 
+        <!-- Profiling (Perfetto / simpleperf / Android Studio's low-overhead profiler) of the
+             non-debuggable builds the phones run (see buildTypes.debug in build.gradle.kts). -->
+        <profileable android:shell="true" />
+
         <!-- FastRPC (Hexagon cDSP) library used by the QNN HTP backend; Android 12+ apps must
              declare vendor public libraries they load (docs/research/ort-qnn-android.md 1.3). -->
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />

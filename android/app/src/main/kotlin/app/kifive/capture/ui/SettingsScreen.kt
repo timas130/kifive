@@ -171,6 +171,11 @@ fun SettingsScreen(controller: CaptureController, onBack: () -> Unit) {
         SwitchSetting("Run the model outside track mode (keypoints in the previews)", s.localPreview) { v ->
             controller.updateSettings { it.copy(localPreview = v) }
         }
+        if (controller.sustainedPerformanceSupported) {
+            SwitchSetting("Sustained performance mode (steady but lower clocks)", s.sustainedPerformance) { v ->
+                controller.updateSettings { it.copy(sustainedPerformance = v) }
+            }
+        }
 
         Section("About")
         Text(

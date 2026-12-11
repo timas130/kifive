@@ -47,6 +47,36 @@ object Nv21 {
         }
     }
 
+    /** [fromPlanes] from a heap copy of the frame (array reads; same output). */
+    fun fromFrame(src: YuvFrame, out: ByteArray) {
+        val w = src.width
+        val h = src.height
+        require(out.size >= size(w, h)) { "output too small" }
+        val y = src.y
+        val yrs = src.yRowStride
+        val yps = src.yPixelStride
+        if (yps == 1) {
+            for (r in 0 until h) System.arraycopy(y, r * yrs, out, r * w, w)
+        } else {
+            for (r in 0 until h) for (c in 0 until w) out[r * w + c] = y[r * yrs + c * yps]
+        }
+        val cw = (w + 1) / 2
+        val ch = (h + 1) / 2
+        val u = src.u
+        val v = src.v
+        val rs = src.uvRowStride
+        val ps = src.uvPixelStride
+        var o = w * h
+        for (r in 0 until ch) {
+            var i = r * rs
+            for (c in 0 until cw) {
+                out[o++] = v[i]
+                out[o++] = u[i]
+                i += ps
+            }
+        }
+    }
+
     /** Integer downscale factor so that `w / f <= maxWidth` (1 when no downscale is needed). */
     fun downscaleFactor(w: Int, maxWidth: Int): Int {
         if (maxWidth <= 0 || w <= maxWidth) return 1

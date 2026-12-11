@@ -18,7 +18,8 @@ toggles (and is applied from then on, re-triangulating the current tick).
 Extensions beyond the SPEC (documented, configurable): views with the point behind the camera
 are treated as outliers; a joint seen by exactly two views whose reprojection error exceeds
 ``two_view_reject_factor`` x threshold is reported invalid (two inconsistent rays have no
-majority to fall back on).
+majority to fall back on). :class:`SingleViewContinuation` (used by the engine) carries a joint
+that was triangulated through a short stretch with only one usable view.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from .calibration.store import CameraCalib
 from .layouts import Layout
 
 __all__ = [
+    "SingleViewContinuation",
     "TriangulationConfig",
     "TriangulationResult",
     "Triangulator",
@@ -72,6 +74,7 @@ class TriangulationResult:
     swapped: np.ndarray         # (C,) current swap state per camera
     kpts_px: np.ndarray         # (C, K, 3) inputs after swap repair
     valid: np.ndarray = field(default=None)  # (K,) bool
+    xn: np.ndarray | None = None              # (C, K, 2) undistorted normalised inputs (NaN = inactive)
 
     def __post_init__(self) -> None:
         if self.valid is None:
@@ -345,7 +348,9 @@ class Triangulator:
                 X, err, proj = self._solve(px, xn, used, conf)
         else:
             self._swap_count[:] = 0
-        return self._finish(X, err, used, conf, px)
+        res = self._finish(X, err, used, conf, px)
+        res.xn = xn
+        return res
 
     def _swap_decision(self, px: np.ndarray, proj: np.ndarray, X: np.ndarray, used: np.ndarray,
                        conf: np.ndarray, active: np.ndarray) -> int | None:
@@ -376,3 +381,89 @@ class Triangulator:
         if best is not None:
             self._swap_count[best] = 0
         return best
+
+
+class SingleViewContinuation:
+    """Carries joints through short stretches with a single usable view (extension of SPEC 7.3).
+
+    With two phones every dropout of one phone (a slow frame, a stalled pose thread, a joint
+    occluded in one view) leaves joints with one view, which cannot be triangulated. Such a joint is
+    continued on the ray of its most confident view, at the depth (in that camera) of its
+    *reference*: the filtered position at the last tick it was triangulated from >= 2 views
+    (:meth:`set_reference`). The camera then fixes the joint's lateral motion; only its depth is
+    frozen. Bounds, so that it cannot run away:
+
+    * only within ``max_ms`` of the reference (after that the joint is invalid as before);
+    * the reference is only ever set from multi-view estimates (never from continued points), so
+      the depth cannot drift, and the next multi-view estimate replaces it (re-acquisition);
+    * a continued point farther than ``max_dist_m`` from the reference, or with the reference
+      behind / too close to the camera, is not used.
+
+    Continued joints have ``views = 1`` and ``conf = view conf x conf_factor`` (a 2-view joint
+    has ``mean conf x 0.5``).
+    """
+
+    def __init__(self, tri: Triangulator, max_ms: float = 500.0, conf_factor: float = 0.3,
+                 max_dist_m: float = 0.5, min_depth_m: float = 0.2) -> None:
+        self.tri = tri
+        self.max_ns = int(max(0.0, float(max_ms)) * 1e6)
+        self.conf_factor = float(conf_factor)
+        self.max_dist_m = float(max_dist_m)
+        self.min_depth_m = float(min_depth_m)
+        self.K = int(tri.layout.num_kpts)
+        self.reset()
+
+    def reset(self) -> None:
+        self.ref = np.full((self.K, 3), np.nan)
+        self.t_ref = np.zeros(self.K, dtype=np.int64)
+        self.has_ref = np.zeros(self.K, dtype=bool)
+
+    def set_reference(self, t_ns: int, points: np.ndarray, mask: np.ndarray) -> None:
+        """Joints in ``mask`` were triangulated from >= 2 views at ``t_ns``; ``points`` are their
+        (filtered) positions."""
+        m = np.asarray(mask, dtype=bool) & np.all(np.isfinite(points), axis=1)
+        if np.any(m):
+            self.ref[m] = points[m]
+            self.t_ref[m] = int(t_ns)
+            self.has_ref[m] = True
+
+    def usable(self, t_ns: int) -> np.ndarray:
+        """``(K,)`` joints with a reference recent enough to be continued at ``t_ns``."""
+        if self.max_ns <= 0:
+            return np.zeros(self.K, dtype=bool)
+        return self.has_ref & (int(t_ns) - self.t_ref <= self.max_ns)
+
+    def apply(self, t_ns: int, res: TriangulationResult) -> np.ndarray:
+        """Continue the invalid joints of ``res`` that qualify (modifies ``res`` in place: points,
+        valid, conf, views, used). Returns the ``(K,)`` mask of continued joints."""
+        single = np.zeros(self.K, dtype=bool)
+        if self.max_ns <= 0 or res.xn is None:
+            return single
+        cand = ~res.valid & self.usable(t_ns)
+        if not np.any(cand):
+            return single
+        conf = np.nan_to_num(res.kpts_px[..., 2], nan=0.0)             # (C, K); 0 for inactive cameras
+        ok = (conf >= self.tri.cfg.min_conf) & np.all(np.isfinite(res.xn), axis=-1)
+        cand &= ok.any(axis=0)
+        j = np.nonzero(cand)[0]
+        if j.size == 0:
+            return single
+        c = np.argmax(np.where(ok[:, j], conf[:, j], -1.0), axis=0)
+        R = self.tri.R[c]
+        t = self.tri.t[c]
+        ref = self.ref[j]
+        z = np.einsum("nij,nj->ni", R, ref)[:, 2] + t[:, 2]
+        ray = np.column_stack((res.xn[c, j, 0], res.xn[c, j, 1], np.ones(j.size)))
+        Xw = np.einsum("nji,nj->ni", R, ray * z[:, None] - t)          # R^T (X_cam - t)
+        good = (z > self.min_depth_m) & np.all(np.isfinite(Xw), axis=1)
+        good &= np.linalg.norm(Xw - ref, axis=1) <= self.max_dist_m
+        if not np.any(good):
+            return single
+        j, c, Xw = j[good], c[good], Xw[good]
+        res.points[j] = Xw
+        res.valid[j] = True
+        res.conf[j] = np.clip(conf[c, j] * self.conf_factor, 0.0, 1.0)
+        res.views[j] = 1
+        res.used[c, j] = True
+        single[j] = True
+        return single

@@ -284,6 +284,9 @@ private fun colorFor(layoutId: Int, i: Int): Color = when {
 
 private fun Double.fmt(d: Int): String = "%.${d}f".format(this)
 
+/** A stage time in ms ("-" before the first sample). */
+private fun Double.ms(): String = if (isFinite()) (if (this < 10.0) "%.1f" else "%.0f").format(this) else "-"
+
 private fun linkText(ui: UiState): String = when (ui.link) {
     LinkState.DISCONNECTED -> "no hub"
     LinkState.CONNECTING -> "connecting to ${ui.hubName ?: ui.hubAddress ?: "hub"}"
@@ -328,9 +331,15 @@ private fun StatusPanel(ui: UiState, name: String, deviceId: String) {
         val st = ui.stats
         val dev = ui.device
         val m = ui.model
-        val perf = "fps ${st.processedFps.fmt(1)} (cam ${st.cameraFps.fmt(1)})  infer ${st.inferMs.fmt(1)}ms" +
-            " (pose ${st.poseMs.fmt(1)}, det ${st.detMs.fmt(1)})  drop ${st.dropped}"
+        val perf = "fps ${st.processedFps.fmt(1)} (cam ${st.cameraFps.fmt(1)})  frame ${st.frameMs.ms()}: copy ${st.copyMs.ms()}" +
+            " crop ${st.sampleMs.ms()} pose ${st.poseMs.ms()} dec ${st.decodeMs.ms()}  drop ${st.dropped}"
         Text(perf, color = Color.White, fontSize = 11.sp, fontFamily = mono)
+        val gaps = st.intervalMaxMs.isFinite() && st.intervalMaxMs > 100.0
+        Text(
+            "interval p50 ${st.intervalP50Ms.ms()} p90 ${st.intervalP90Ms.ms()} max ${st.intervalMaxMs.ms()}  " +
+                "det ${st.detMs.ms()} (input ${st.detInputMs.ms()} run ${st.detRunMs.ms()}) ${st.detPerS.fmt(1)}/s",
+            color = if (gaps) Color(0xFFFFB74D) else Color.White, fontSize = 11.sp, fontFamily = mono,
+        )
         val thermal = dev?.let { DeviceStatus.thermalLabel(it.thermalStatus) } ?: "?"
         val hot = (dev?.thermalStatus ?: 0) >= android.os.PowerManager.THERMAL_STATUS_MODERATE
         val thermalColor = if (hot) Color(0xFFFF5252) else Color.White
@@ -344,6 +353,17 @@ private fun StatusPanel(ui: UiState, name: String, deviceId: String) {
             m.progress?.let { LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth()) }
         }
         m.fallbackReason?.let { Text("CPU fallback: $it", color = Color(0xFFFFB74D), fontSize = 11.sp) }
+        if (ui.debugBuild) {
+            Text(
+                "debuggable build: ART runs the app's code several times slower; install a release build for capture",
+                color = Color(0xFFFF8A65), fontSize = 11.sp,
+            )
+        }
+        if (dev?.powerSave == true) {
+            Text("battery saver is on: the system throttles the phone; turn it off for capture", color = Color(0xFFFF8A65), fontSize = 11.sp)
+        } else if (dev?.lowBattery == true) {
+            Text("battery ${dev.batteryPct}% and not charging: plug in (phones throttle when nearly empty)", color = Color(0xFFFFB74D), fontSize = 11.sp)
+        }
         if (hot) {
             Text(
                 "phone is hot ($thermal): detector and preview keypoints slowed down; use Screen off, a fan or 30 fps",

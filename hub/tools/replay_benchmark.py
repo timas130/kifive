@@ -6,7 +6,7 @@ reports what the dashboard user sees:
 
 * **gray bones**: % of poses with every body bone observed, % with any body bone gray (not
   observed), the number of observed -> gray transitions (per bone) and how many gray runs are
-  short flickers (<= 3 ticks);
+  short flickers (< 0.1 s);
 * **still-actor jitter**: still windows (1 s, step 0.5 s) are found from the phones' raw 2D
   keypoints, so they do not depend on the engine settings under test: in every phone, nose,
   shoulders, hips, wrists and ankles stay within ``--still-px`` pixels. In those windows the
@@ -167,18 +167,18 @@ def benchmark(path: str | Path, overrides: dict | None = None, *, defaults: bool
                  "duration_s": round(stats.duration_s, 2)}
     if not obs:
         return out
-    O = np.array(obs)                          # (N, B) observed
+    O = np.array(obs)                          # (poses, bones) observed
     G = ~O
-    N = len(O)
     trans = int(np.sum(O[:-1] & G[1:]))
     runs = [r for b in range(G.shape[1]) for r in _runs(G[:, b])]
+    short = max(1, int(round(0.1 * cfg.output_fps)))
     out.update({
         "all_body_observed_pct": round(100.0 * O.all(axis=1).mean(), 2),
         "any_body_gray_pct": round(100.0 * G.any(axis=1).mean(), 2),
         "body_bone_gray_pct": round(100.0 * G.mean(), 2),
         "gray_transitions": trans,
         "gray_transitions_per_min": round(trans / max(stats.duration_s, 1e-9) * 60.0, 1),
-        "gray_runs_le3_ticks": int(sum(1 for r in runs if r <= 3)),
+        "short_gray_runs": int(sum(1 for r in runs if r < short)),
         "gray_run_ticks_p50": float(np.median(runs)) if runs else 0.0,
         "per_bone_gray_pct": {b: round(100.0 * G[:, i].mean(), 1) for i, b in enumerate(BODY_BONES) if G[:, i].any()},
         "delay_ms_p50": round(float(np.median(delays)), 1),
@@ -223,7 +223,7 @@ def summary_line(r: dict) -> str:
     s = r.get("step_mm") or {}
     return (f"all-body-observed {r.get('all_body_observed_pct')} %  any-gray {r.get('any_body_gray_pct')} %  "
             f"obs->gray {r.get('gray_transitions')} ({r.get('gray_transitions_per_min')}/min, "
-            f"{r.get('gray_runs_le3_ticks')} runs <= 3 ticks)  delay p50/p90 {r.get('delay_ms_p50')}/"
+            f"{r.get('short_gray_runs')} gray runs < 0.1 s)  delay p50/p90 {r.get('delay_ms_p50')}/"
             f"{r.get('delay_ms_p90')} ms  valid {r.get('body17_valid_pct')} % (single-view "
             f"{r.get('body17_single_view_pct')} %)\n    still {r.get('still_s')} s: jitter mm "
             + " ".join(f"{k} {v}" for k, v in j.items()) + "   step mm " + " ".join(f"{k} {v}" for k, v in s.items()))

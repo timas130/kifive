@@ -192,4 +192,55 @@ class RealModelTest {
             assertTrue(Geometry.iou(res.bbox, res2.bbox) > 0.5)
         }
     }
+
+    /**
+     * The phone's mode: the real YOLOX detector on its own thread (desktop ORT session used from
+     * that thread while the pose session runs on this one), the frame sampled from a heap copy.
+     * The first frame only starts the detector; once it finished, the next frame uses its box and
+     * must give the same keypoints as the synchronous reference.
+     */
+    @Test
+    fun realModelAsyncDetector() {
+        val r = resolve()
+        assumeTrue(r != null, "KIFIVE_MODEL_DIR not set: real-model test skipped")
+        val (meta, poseFile, detFile) = r!!
+        assumeTrue(detFile != null, "KIFIVE_DET_MODEL not set: async detector test skipped")
+        assumeTrue(meta.layoutId == 1 && meta.numKpts == 133 && meta.pose.inputW == 192, "fixture is for RTMW 256x192")
+        val w = fx.at("frame.width").i()
+        val h = fx.at("frame.height").i()
+        val upright = fx.at("frame.upright_deg").d()
+        val frame = app.kifive.capture.core.image.YuvFrame().apply {
+            copyFrom(YuvPlanes.i420(TestFiles.bytes("pose2d/frame_320x240.i420"), w, h))
+        }
+        val src = app.kifive.capture.core.image.YuvFrameSource(frame)
+        val exec = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            OrtDesktopRunner(meta, poseFile, detFile).use { ort ->
+                val pipe = TopDownPipeline(ort, PipelineConfig(), detectorExecutor = exec)
+                assertTrue(pipe.asyncDetector)
+                val r0 = pipe.process(src, upright)
+                assertTrue(r0.detSubmitted)
+                assertTrue(!r0.person, "nobody is known before the first detection")
+                assertTrue(pipe.awaitDetectorIdle(30_000))
+                val r1 = pipe.process(src, upright)
+                assertTrue(r1.detRan && r1.person)
+                assertEquals(PersonBox.Source.DETECTOR, r1.boxSource)
+                val kp = fx.at("decoded.keypoints").l()
+                var maxPx = 0.0
+                for (j in 0 until 133) {
+                    val e = kp[j].dArr()
+                    maxPx = max(maxPx, hypot(e[0] - r1.keypoints[3 * j], e[1] - r1.keypoints[3 * j + 1]))
+                }
+                println(("real model, async detector: det %.1f ms (input %.1f, run %.1f) on its thread, frame %.1f ms " +
+                    "(crop %.2f, pose %.1f, decode %.2f), keypoints max |d| = %g px").format(
+                        r1.detMs, r1.detInputMs, r1.detRunMs, r1.inferMs, r1.sampleMs, r1.runMs, r1.decodeMs, maxPx,
+                    ))
+                assertTrue(maxPx < 1.0, "keypoints differ by $maxPx px")
+                val r2 = pipe.process(src, upright)
+                assertEquals(PersonBox.Source.TRACKER, r2.boxSource)
+            }
+        } finally {
+            exec.shutdown()
+        }
+    }
 }

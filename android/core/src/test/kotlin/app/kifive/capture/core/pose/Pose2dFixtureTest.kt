@@ -9,6 +9,8 @@ import app.kifive.capture.core.geometry.Geometry
 import app.kifive.capture.core.geometry.PersonBox
 import app.kifive.capture.core.i
 import app.kifive.capture.core.image.ImageSource
+import app.kifive.capture.core.image.YuvFrame
+import app.kifive.capture.core.image.YuvFrameSource
 import app.kifive.capture.core.image.YuvPlanes
 import app.kifive.capture.core.image.YuvSource
 import app.kifive.capture.core.l
@@ -125,6 +127,9 @@ class Pose2dFixtureTest {
         "NV21" to YuvSource(YuvPlanes.nv21(nv21, w, h)),
         "NV21 padded rowStride 336" to YuvSource(paddedNv21(336)),
         "NV12" to YuvSource(nv12()),
+        // the phone samples a heap copy of the camera planes (array sampler, bit-identical)
+        "NV21 padded rowStride 336, frame copy" to YuvFrameSource(YuvFrame().apply { copyFrom(paddedNv21(336)) }),
+        "I420 frame copy" to YuvFrameSource(YuvFrame().apply { copyFrom(YuvPlanes.i420(i420, w, h)) }),
     )
 
     // ---- step 1: detector letterbox ------------------------------------------------------------

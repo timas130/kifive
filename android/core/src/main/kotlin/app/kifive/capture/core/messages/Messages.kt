@@ -75,6 +75,11 @@ data class ModelStatus(
     /** Extra (non-spec, ignored by the hub): why QNN was not used, or a load error. */
     val error: String? = null,
     val precision: String? = null,
+    /**
+     * Optional: how the sessions run, e.g. "QNN HTP SM8750 (HTP v79), cached context; det CPU
+     * (XNNPACK, 2 threads)".
+     */
+    val detail: String? = null,
 ) {
     fun toJson(): Map<String, Any?> = LinkedHashMap<String, Any?>().apply {
         putIfNotNull("id", id)
@@ -83,18 +88,55 @@ data class ModelStatus(
         putIfNotNull("loaded", loaded)
         putIfNotNull("error", error)
         putIfNotNull("precision", precision)
+        putIfNotNull("detail", detail)
     }
 }
 
+/**
+ * STATUS `stats` (SPEC 4.3). Besides the spec keys the phone reports an optional per-stage timing
+ * breakdown and power state (all optional; times are medians over the recent frames, in ms).
+ */
 data class PhoneStats(
+    /** Processed (model) frames per second. */
     val fps: Double? = null,
+    /** Per-frame time on the processing thread (FRAME `infer_time`): crop + pose + decode (+ frame copies). */
     val inferMs: Double? = null,
+    /** Detector run (letterbox + model + decode); asynchronous, does not delay frames. */
     val detMs: Double? = null,
     val dropped: Long? = null,
     val batteryPct: Int? = null,
     val batteryTempC: Double? = null,
     val thermalStatus: Int? = null,
     val charging: Boolean? = null,
+    /** Frames delivered by the camera per second. */
+    val cameraFps: Double? = null,
+    /** Whole processing-thread time per frame (copy, uploads, pipeline, FRAME send). */
+    val frameMs: Double? = null,
+    /** Camera planes -> heap copy. */
+    val copyMs: Double? = null,
+    /** Pose crop sampling (YUV -> normalised NCHW). */
+    val sampleMs: Double? = null,
+    /** Pose model run (ORT `session.run`, incl. input/output copies). */
+    val poseMs: Double? = null,
+    /** SimCC decode + mapping to image pixels. */
+    val decodeMs: Double? = null,
+    /** Detector letterbox sampling / detector model run (parts of [detMs]). */
+    val detInputMs: Double? = null,
+    val detRunMs: Double? = null,
+    /** Detector runs per second. */
+    val detPerS: Double? = null,
+    /** Capture-time intervals between consecutive processed frames: median, p90, max. */
+    val intervalP50Ms: Double? = null,
+    val intervalP90Ms: Double? = null,
+    val intervalMaxMs: Double? = null,
+    /** Android battery saver is on (`PowerManager.isPowerSaveMode`): CPU/GPU throttled. */
+    val powerSave: Boolean? = null,
+    /** `Window.setSustainedPerformanceMode` is active. */
+    val sustainedPerf: Boolean? = null,
+    /** The app is a debuggable build: ART runs its Kotlin code much slower (install a release build). */
+    val debuggable: Boolean? = null,
+    /** `PowerManager.getThermalHeadroom(10)`: 1.0 = throttling starts (SEVERE); null when unsupported. */
+    val thermalHeadroom: Double? = null,
 ) {
     fun toJson(): Map<String, Any?> = LinkedHashMap<String, Any?>().apply {
         putIfNotNull("fps", fps)
@@ -105,6 +147,22 @@ data class PhoneStats(
         putIfNotNull("battery_temp_c", batteryTempC)
         putIfNotNull("thermal_status", thermalStatus)
         putIfNotNull("charging", charging)
+        putIfNotNull("camera_fps", cameraFps)
+        putIfNotNull("frame_ms", frameMs)
+        putIfNotNull("copy_ms", copyMs)
+        putIfNotNull("sample_ms", sampleMs)
+        putIfNotNull("pose_ms", poseMs)
+        putIfNotNull("decode_ms", decodeMs)
+        putIfNotNull("det_input_ms", detInputMs)
+        putIfNotNull("det_run_ms", detRunMs)
+        putIfNotNull("det_per_s", detPerS)
+        putIfNotNull("interval_p50_ms", intervalP50Ms)
+        putIfNotNull("interval_p90_ms", intervalP90Ms)
+        putIfNotNull("interval_max_ms", intervalMaxMs)
+        putIfNotNull("power_save", powerSave)
+        putIfNotNull("sustained_perf", sustainedPerf)
+        putIfNotNull("debuggable", debuggable)
+        putIfNotNull("thermal_headroom", thermalHeadroom)
     }
 }
 

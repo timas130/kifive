@@ -122,6 +122,47 @@ class JsonAndMessagesTest {
     }
 
     @Test
+    fun statusTimingBreakdownKeysAreOptionalAndFitOneDatagram() {
+        // every optional stats / model key filled: still one unfragmented datagram
+        val s = PhoneStatus(
+            deviceId = "9f3c2a1b7d4e5f60", name = "Phone A with a long name", deviceModel = "SM-S928B", soc = "SM8650",
+            androidSdk = 36, appVersion = "0.1.0", state = PhoneMode.TRACK,
+            camera = CameraStatus(
+                cameraId = "0", physicalId = "2", width = 1280, height = 720, fps = 60, timestampSource = "REALTIME",
+                sensorOrientation = 90, uprightRotationDeg = 90.0, focusLocked = true, focusDistanceDiopters = 0.35,
+                exposureLocked = true, exposureNs = 4_000_000, iso = 5417,
+                intrinsicsHint = doubleArrayOf(968.123, 967.5, 639.5, 359.5, 0.0), distortionHint = doubleArrayOf(0.08, -0.21, 0.0011, -0.0007, 0.11),
+            ),
+            model = ModelStatus(
+                "rtmw-m-256-a16w8", 1, "qnn-htp", true, error = null, precision = "a16w8",
+                detail = "QNN HTP SM8750 (HTP v79), compiled in 12.3 s (cached); det CPU (XNNPACK, 2 threads)",
+            ),
+            stats = PhoneStats(
+                fps = 59.8, inferMs = 9.4, detMs = 61.2, dropped = 123456, batteryPct = 81, batteryTempC = 37.5,
+                thermalStatus = 1, charging = false, cameraFps = 60.0, frameMs = 11.3, copyMs = 0.4, sampleMs = 2.1,
+                poseMs = 5.6, decodeMs = 0.3, detInputMs = 9.8, detRunMs = 50.1, detPerS = 1.9, intervalP50Ms = 16.7,
+                intervalP90Ms = 16.8, intervalMaxMs = 33.4, powerSave = false, sustainedPerf = false, debuggable = false,
+                thermalHeadroom = 0.42,
+            ),
+        )
+        val bytes = Kfv1.encodeJson(Kfv1.MSG_STATUS, s.toJson())
+        val back = (Kfv1.decode(bytes) as JsonMessage).body
+        val st = back["stats"] as Map<*, *>
+        for (k in listOf(
+            "camera_fps", "frame_ms", "copy_ms", "sample_ms", "pose_ms", "decode_ms", "det_input_ms", "det_run_ms",
+            "det_per_s", "interval_p50_ms", "interval_p90_ms", "interval_max_ms", "power_save", "sustained_perf",
+            "debuggable", "thermal_headroom",
+        )) assertTrue(st.containsKey(k), k)
+        assertEquals(5.6, st["pose_ms"])
+        assertEquals(false, st["power_save"])
+        assertTrue((back["model"] as Map<*, *>)["detail"].toString().startsWith("QNN HTP"))
+        assertTrue(bytes.size < 1400, "STATUS is ${bytes.size} bytes")
+        // and an old-style object has none of them
+        val minimal = PhoneStats(59.8, 9.4, 0.0, 12).toJson()
+        assertEquals(setOf("fps", "infer_ms", "det_ms", "dropped"), minimal.keys)
+    }
+
+    @Test
     fun hostPort() {
         assertEquals("192.168.1.10" to 39500, HostPort.parse(" 192.168.1.10 "))
         assertEquals("studio-pc.local" to 40000, HostPort.parse("studio-pc.local:40000"))

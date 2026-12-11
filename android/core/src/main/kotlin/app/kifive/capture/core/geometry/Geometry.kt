@@ -200,7 +200,15 @@ data class PersonBox(
     val score: Double = 0.0,
     val source: Source = Source.NONE,
 ) {
-    enum class Source(val label: String) { NONE(""), DETECTOR("detector"), TRACKER("tracker"), FULL("full") }
+    enum class Source(val label: String) {
+        NONE(""), DETECTOR("detector"), TRACKER("tracker"), FULL("full"),
+
+        /**
+         * The last box held for a few frames after the tracker lost the person, while an
+         * asynchronous detector run is pending ([app.kifive.capture.core.pose.PipelineConfig.holdBoxMs]).
+         */
+        HOLD("hold"),
+    }
 
     /** 4 corners as `[x0, y0, x1, y1, x2, y2, x3, y3]`: upright top-left, top-right, bottom-right, bottom-left. */
     fun corners(): DoubleArray {

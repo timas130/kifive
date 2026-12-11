@@ -54,15 +54,21 @@ output_fps = 60.0         # fusion tick + Live Link / VMC rate
 # 7.2 buffers and adaptive delay
 buffer_horizon_s = 1.5
 delay_min_ms = 15.0
-delay_max_ms = 150.0
+delay_max_ms = 250.0      # the adaptive delay never exceeds this (dashboard warns when phones need more)
 delay_margin_ms = 5.0
 delay_initial_ms = 40.0
 delay_percentile = 90.0
 delay_rise_tau_s = 0.25
 delay_fall_tau_s = 3.0
-interp_max_gap_frames = 2.5
-hold_max_frames = 1.0
-hold_conf_factor = 0.7
+interval_percentile = 90.0   # "p90" frame interval: delay need = p90 latency + p90 interval
+interp_max_gap_frames = 2.5  # interpolate across max(2.5 x median, 3.5 x p90 interval), at most 400 ms
+interp_gap_hi_factor = 3.5
+interp_max_gap_ms = 400.0
+hold_max_frames = 1.0        # hold the newest frame max(1 x median, 2.5 x p90 interval), at most 250 ms,
+hold_hi_factor = 2.5
+hold_max_ms = 250.0
+hold_conf_factor = 0.7       # conf x 0.7 for one median interval, then decaying to x 0.7 x 0.5
+hold_end_factor = 0.5
 # 7.3 triangulation
 min_conf = 0.3
 max_reproj_px = "auto"    # "auto" = max(max_reproj_min_px, max_reproj_diag_frac x image diagonal)
@@ -73,6 +79,9 @@ swap_repair = true
 swap_min_ratio = 0.4
 swap_min_px = 8.0
 swap_hysteresis = 3
+single_view_max_ms = 500.0     # continue a joint seen by one phone along its ray (0 = off)
+single_view_conf_factor = 0.3
+single_view_max_dist_m = 0.5
 # 7.4 One Euro filters (min_cutoff in Hz, beta per mm/s)
 filter_body_min_cutoff = 1.2
 filter_body_beta = 0.05
@@ -98,6 +107,7 @@ contact_release_margin = 0.03
 contact_release_speed = 0.5
 contact_blend_s = 0.15
 max_pelvis_drop = 0.15
+observed_debounce_ms = 50.0    # dashboard: a bone turns gray / back after this much time
 # 7.7 face curves
 face_enabled = true
 face_mirror = false

@@ -39,6 +39,15 @@ android {
     }
 
     buildTypes {
+        debug {
+            // app-debug.apk is the APK people install (README, CI artifact). A debuggable app runs
+            // its Kotlin hot loops (YUV sampling of every frame, SimCC decode) several times slower:
+            // ART turns off most compiler optimizations for debuggable apps. So the debug build is
+            // not debuggable unless asked for (to attach a debugger or use `adb shell run-as`):
+            //   ./gradlew -Pkifive.debuggable=true :app:assembleDebug
+            // The manifest's <profileable android:shell="true"/> keeps it profileable (Perfetto, simpleperf).
+            isDebuggable = providers.gradleProperty("kifive.debuggable").map { it.toBoolean() }.getOrElse(false)
+        }
         release {
             // Keep it simple and debuggable on the bench; ORT/QNN use JNI + reflection anyway.
             isMinifyEnabled = false

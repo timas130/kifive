@@ -254,6 +254,60 @@ def set_timer_resolution(fine: bool) -> bool:
         return False
 
 
+#: Processing rate below which a tracking phone is flagged (frames per second).
+LOW_FPS = 20.0
+#: Battery level (%) below which a phone that is not charging is flagged.
+LOW_BATTERY_PCT = 20.0
+
+
+def phone_perf_warnings(d: dict, fs: dict | None, delay_max_ms: float) -> list[dict]:
+    """Why a tracking phone may make the pose flicker or lag (dashboard): it processes fewer than
+    ``LOW_FPS`` frames per second, its frames come irregularly (long gaps, e.g. a person detector
+    that blocks the pose thread), it needs more output delay than the adaptive delay may use, or it
+    runs on a low battery / battery saver (Android throttles the CPU and NPU). ``d`` is the phone's
+    dashboard row (:meth:`Phone.to_json`), ``fs`` its engine statistics
+    (:meth:`FusionEngine.device_stats`). Optional STATUS timings (``det_ms``, ``pose_ms``, ...) are
+    quoted when the phone reports them. The frame checks apply while the phone streams FRAMEs
+    (track / preview; the rate only in track), the battery checks always."""
+    out: list[dict] = []
+    streaming = d.get("state") in ("track", "preview")
+    tm = {k: v for k, v in (d.get("timings_ms") or {}).items() if isinstance(v, (int, float)) and v > 0}
+    if d.get("infer_ms") and "pose_ms" not in tm:
+        tm["infer_ms"] = d["infer_ms"]
+    names = {"pose_ms": "pose", "infer_ms": "model", "det_ms": "person detector", "sample_ms": "crop",
+             "decode_ms": "decode", "frame_interval_ms": "frame interval"}
+    timing = ", ".join(f"{names[k]} {v:.0f} ms" for k, v in tm.items() if k in names)
+    fps = d.get("fps")
+    age = d.get("last_frame_age_ms")
+    frames_flowing = age is not None and age < 1000.0 and (fs is None or (fs.get("frames") or 0) >= 30)
+    if d.get("state") == "track" and frames_flowing and isinstance(fps, (int, float)) and 0 < fps < LOW_FPS:
+        out.append({"level": "warn", "text": f"processes only {fps:.0f} frames/s (under {LOW_FPS:.0f}): fast motion is "
+                    "tracked less accurately and the output delay grows" + (f" (phone: {timing})" if timing else "")})
+    iv = (fs or {}).get("interval_ms")
+    if streaming and fs is not None and fs.get("irregular") and iv:
+        text = f"irregular frames: gaps up to {iv['max']:.0f} ms (median {iv['p50']:.0f} ms, p90 {iv['p90']:.0f} ms)"
+        det = tm.get("det_ms")
+        if det is not None and det >= 50.0 and iv["max"] >= 2.0 * iv["p50"]:
+            text += f"; the person detector ({det:.0f} ms) probably blocks the pose processing"
+        out.append({"level": "warn", "text": text})
+    if streaming and fs is not None and fs.get("delay_limited") and fs.get("delay_need_ms") is not None:
+        lat = fs.get("latency_p90_ms")
+        ivp = iv["p90"] if iv else None
+        parts = ([f"latency p90 {lat:.0f} ms"] if lat is not None else []) + (
+            [f"frame interval p90 {ivp:.0f} ms"] if ivp is not None else [])
+        out.append({"level": "warn", "text": f"needs a {fs['delay_need_ms']:.0f} ms output delay"
+                    + (f" ({' + '.join(parts)})" if parts else "")
+                    + f" but the delay is limited to {delay_max_ms:.0f} ms (engine.delay_max_ms): its late frames are "
+                    "held or bridged from the other phones"})
+    bat = d.get("battery_pct")
+    if d.get("power_save"):
+        out.append({"level": "warn", "text": "battery saver is on: Android throttles the camera, CPU and NPU"})
+    elif isinstance(bat, (int, float)) and bat < LOW_BATTERY_PCT and d.get("charging") is False:
+        out.append({"level": "warn", "text": f"battery {bat:.0f} % and not charging: connect a charger (a low battery "
+                    "turns on the battery saver, which throttles the phone)"})
+    return out
+
+
 class HubApp:
     """See module docstring."""
 
@@ -1345,6 +1399,8 @@ class HubApp:
             out.append({"level": "warn", "text": "needs calibration (resolution changed)" if fs.get("in_calibration")
                         else "not calibrated: not used for the pose"})
         out += self._phone_model_warnings(ph)
+        if d.get("online"):
+            out += phone_perf_warnings(d, fs, self.engine.buffers.delay.max_ns / 1e6)
         return out
 
     def _phone_json(self, ph: Phone, now: int, fusion: dict | None = None) -> dict:
@@ -1382,7 +1438,12 @@ class HubApp:
         p_lat = _pct(self.latency_ms, (50.0, 95.0))
         p_late = _pct(self.tick_late_ms, (50.0, 99.0))
         res = self.latest_pose
-        return {**st, "tick_hz": round(tick_hz, 2), "ticks": self.ticks, "poses": self.poses,
+        warnings = []
+        if st.get("delay_limited") and st.get("delay_need_ms") is not None:
+            warnings.append({"level": "warn", "text": f"output delay at its maximum ({st['delay_max_ms']:.0f} ms) but the "
+                             f"phones need {st['delay_need_ms']:.0f} ms: late frames are held or bridged from fewer "
+                             "phones (see the phone warnings; engine.delay_max_ms)"})
+        return {**st, "warnings": warnings, "tick_hz": round(tick_hz, 2), "ticks": self.ticks, "poses": self.poses,
                 "step_ms_p50": p_step[0], "step_ms_p95": p_step[1],
                 "latency_ms_p50": p_lat[0], "latency_ms_p95": p_lat[1],
                 "tick_late_ms_p50": p_late[0], "tick_late_ms_p99": p_late[1],

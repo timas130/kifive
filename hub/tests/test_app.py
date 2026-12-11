@@ -734,3 +734,77 @@ async def test_simulator_installs_its_ground_truth_without_saving_it(tmp_path: P
     finally:
         await sim.stop()
         await app.stop()
+
+
+# ============================================================================================ slow phones
+def test_phone_performance_warnings() -> None:
+    """Why a phone makes the pose flicker or lag: slow or irregular frames, a delay need above the
+    maximum, battery saver / low battery. Optional STATUS timings are quoted when present."""
+    from kifive_hub.app import phone_perf_warnings
+
+    good = {"state": "track", "online": True, "fps": 59.5, "last_frame_age_ms": 20.0, "infer_ms": 9.0,
+            "battery_pct": 80, "charging": False, "power_save": None, "timings_ms": {}}
+    fs_good = {"frames": 900, "irregular": False, "interval_ms": {"p50": 16.7, "p90": 16.7, "max": 33.3, "long": 0},
+               "delay_limited": False, "delay_need_ms": 50.0, "latency_p90_ms": 30.0}
+    assert phone_perf_warnings(good, fs_good, 250.0) == []
+    # the measured take: 14 frames/s, detector stalls, needs ~260 ms, 7 % battery
+    slow = dict(good, fps=14.2, infer_ms=56.9, battery_pct=7, timings_ms={"det_ms": 268.3, "pose_ms": None})
+    fs_slow = {"frames": 600, "irregular": True, "interval_ms": {"p50": 66.7, "p90": 100.0, "max": 366.7, "long": 3},
+               "delay_limited": True, "delay_need_ms": 262.0, "latency_p90_ms": 157.0}
+    w = phone_perf_warnings(slow, fs_slow, 250.0)
+    text = " | ".join(x["text"] for x in w)
+    assert [x["level"] for x in w] == ["warn"] * 4, text
+    assert "processes only 14 frames/s (under 20)" in text and "person detector 268 ms" in text and "model 57 ms" in text
+    assert "irregular frames: gaps up to 367 ms (median 67 ms, p90 100 ms)" in text
+    assert "the person detector (268 ms) probably blocks the pose processing" in text
+    assert "needs a 262 ms output delay (latency p90 157 ms + frame interval p90 100 ms)" in text
+    assert "limited to 250 ms" in text and "battery 7 % and not charging" in text
+    # battery saver wins over the battery level; charging phones with a low battery are fine
+    w = phone_perf_warnings(dict(good, power_save=True, battery_pct=5), fs_good, 250.0)
+    assert [x["text"] for x in w] == ["battery saver is on: Android throttles the camera, CPU and NPU"]
+    assert phone_perf_warnings(dict(good, battery_pct=5, charging=True), fs_good, 250.0) == []
+    # no frame-rate verdict before the frames flow (startup), or outside track mode
+    assert phone_perf_warnings(dict(good, fps=5.0), dict(fs_good, frames=10), 250.0) == []
+    assert phone_perf_warnings(dict(good, fps=5.0, state="preview"), fs_good, 250.0) == []
+    assert phone_perf_warnings(dict(good, fps=5.0, last_frame_age_ms=5000.0), fs_good, 250.0) == []
+    # an idle phone: no frame checks, but the battery is still reported
+    w = phone_perf_warnings(dict(slow, state="idle"), fs_slow, 250.0)
+    assert [x["text"][:10] for x in w] == ["battery 7 "]
+    # newer apps report their pipeline timings: quoted in the frame-rate warning
+    w = phone_perf_warnings(dict(good, fps=12.0, timings_ms={"pose_ms": 45.0, "sample_ms": 4.0, "decode_ms": None}),
+                            fs_good, 250.0)
+    assert w[0]["text"].endswith("(phone: pose 45 ms, crop 4 ms)")
+
+
+async def test_dashboard_shows_slow_phone_and_delay_warnings(tmp_path: Path) -> None:
+    gt = ground_truth(2)
+    app = make_app(tmp_path, calibration=gt)
+    size = tuple(gt.cameras[0].image_size)
+    a, b = gt.device_ids
+    add_phone(app, a, port=6001)
+    add_phone(app, b, port=6002)
+    status = {"device_id": a, "name": "slow", "state": "track",
+              "stats": {"fps": 7.1, "infer_ms": 86.9, "det_ms": 268.3, "battery_pct": 7, "charging": False,
+                        "power_save": False, "pose_ms": 50.0, "frame_interval_ms": 66.0, "unknown_key": 1}}
+    app.udp.handle(P.encode_json(P.MSG_STATUS, status), ("10.0.0.2", 6001), now_ns())
+    # 40 frames over 2.6 s from each phone, phone a with 300 ms latency: the delay hits its maximum
+    t_end = now_ns()
+    t_start = t_end - 2_600_000_000
+    for k in range(40):
+        tc = t_start + k * 65_000_000
+        app.udp.handle(frame(a, tc, size, seq=k + 1), ("10.0.0.2", 6001), tc + 300_000_000)
+        app.udp.handle(frame(b, tc + 5_000_000, size, seq=k + 1), ("10.0.0.2", 6002), tc + 40_000_000)
+    for k in range(120):
+        app.engine.step(t_end - 1_000_000_000 + k * 16_666_667)
+    st = json.loads(json.dumps(app.state(), allow_nan=False))
+    by_id = {p["device_id"]: p for p in st["phones"]}
+    pa = by_id[a]
+    assert pa["power_save"] is False and pa["timings_ms"]["det_ms"] == 268.3 and pa["timings_ms"]["pose_ms"] == 50.0
+    assert pa["timings_ms"]["sample_ms"] is None and pa["fusion"]["delay_limited"]
+    texts = [w["text"] for w in pa["warnings"]]
+    assert any("output delay" in t and "limited to 250 ms" in t for t in texts), texts
+    assert any(t.startswith("battery 7 % and not charging") for t in texts), texts
+    assert not by_id[b]["fusion"]["delay_limited"]
+    eng = st["engine"]
+    assert eng["delay_limited"] and eng["delay_max_ms"] == 250.0 and eng["delay_need_ms"] > 300.0
+    assert [w["level"] for w in eng["warnings"]] == ["warn"] and "at its maximum (250 ms)" in eng["warnings"][0]["text"]

@@ -5,6 +5,8 @@ import android.graphics.Rect
 import android.graphics.YuvImage
 import android.os.SystemClock
 import android.util.Log
+import app.kifive.capture.core.image.Nv21
+import app.kifive.capture.core.image.YuvFrame
 import app.kifive.capture.core.net.UploadBackoff
 import app.kifive.capture.core.net.UploadRequest
 import java.io.ByteArrayOutputStream
@@ -20,10 +22,12 @@ import java.util.concurrent.atomic.AtomicLong
  * HTTP JPEG uploads to the hub (SPEC 5: `POST /api/phones/{device_id}/frame`): calibration
  * frames, preview frames and snapshots, in the raw sensor orientation, with the capture
  * metadata in `X-KF-*` headers (`X-KF-Slot` for calibration frames taken on the hub-time slot
- * grid). The NV21 buffer comes from a small pool owned by this class; encoding and the HTTP
- * request run on one background thread, and a new job is dropped while the previous one is
- * still running (never queue frames behind a slow network). The results of calibration and
- * preview uploads feed [backoff], which the caller asks before starting one.
+ * grid). The caller only bulk-copies the camera planes into a [YuvFrame] from a small pool owned
+ * by this class (~0.2 ms); NV21 repacking, the preview downscale, JPEG encoding and the HTTP
+ * request all run on one background thread, so they never delay the processing thread. A new
+ * job is dropped while the previous one is still running (never queue frames behind a slow
+ * network). The results of calibration and preview uploads feed [backoff], which the caller
+ * asks before starting one.
  */
 class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
 
@@ -31,9 +35,10 @@ class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
 
     class Job(
         val url: String,
-        val nv21: ByteArray,
-        val width: Int,
-        val height: Int,
+        /** A copy of the camera frame from [obtainFrame] (returned to the pool after the upload). */
+        val frame: YuvFrame,
+        /** Downscale (integer factor, [Nv21.downscaleFactor]) to at most this width; 0 = full size. */
+        val maxWidth: Int,
         val quality: Int,
         val kind: Kind,
         val captureTsNs: Long,
@@ -44,7 +49,7 @@ class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
         val slot: Long? = null,
     )
 
-    private val pool = ArrayBlockingQueue<ByteArray>(poolSize)
+    private val pool = ArrayBlockingQueue<YuvFrame>(poolSize)
     private val maxBytes = maxBytes
     private val exec = Executors.newSingleThreadExecutor { r -> Thread(r, "kf-upload").apply { isDaemon = true } }
     private val busy = AtomicBoolean(false)
@@ -58,29 +63,32 @@ class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
     /** Backoff of the periodic (calibration and preview) uploads; snapshots neither wait nor count. */
     val backoff = UploadBackoff()
 
+    // upload thread only: NV21 scratch buffers (full size and downscaled)
+    private var nv21 = ByteArray(0)
+    private var small = ByteArray(0)
+
     init {
-        repeat(poolSize) { pool.add(ByteArray(0)) }
+        repeat(poolSize) { pool.add(YuvFrame()) }
     }
 
     /** True if a job could be started now (call before copying a frame). */
     val isIdle: Boolean get() = !busy.get()
 
-    /** A buffer of at least [size] bytes from the pool, or null when all are in use. */
-    fun obtainBuffer(size: Int): ByteArray? {
-        if (size > maxBytes) return null
-        val b = pool.poll() ?: return null
-        return if (b.size >= size) b else ByteArray(size)
+    /** A frame buffer from the pool for a `w x h` image, or null when all are in use or the image is too large. */
+    fun obtainFrame(w: Int, h: Int): YuvFrame? {
+        if (Nv21.size(w, h) > maxBytes) return null
+        return pool.poll()
     }
 
-    fun recycle(buf: ByteArray) {
-        pool.offer(buf)
+    fun recycle(frame: YuvFrame) {
+        pool.offer(frame)
     }
 
     /** Start [job] in the background; false (and the buffer recycled) when busy. */
     fun submit(job: Job): Boolean {
         if (!busy.compareAndSet(false, true)) {
             dropped.incrementAndGet()
-            recycle(job.nv21)
+            recycle(job.frame)
             return false
         }
         exec.execute {
@@ -96,17 +104,33 @@ class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
                 if (periodic) backoff.onFailure(SystemClock.elapsedRealtime())
                 if (failed.get() % 20 == 1L) Log.w(TAG, "upload failed: ${e.message}")
             } finally {
-                recycle(job.nv21)
+                recycle(job.frame)
                 busy.set(false)
             }
         }
         return true
     }
 
+    /** NV21 of [job]'s frame (downscaled for previews) in a scratch buffer: (buffer, width, height). */
+    private fun toNv21(job: Job): Triple<ByteArray, Int, Int> {
+        val f = job.frame
+        val w = f.width
+        val h = f.height
+        if (nv21.size < Nv21.size(w, h)) nv21 = ByteArray(Nv21.size(w, h))
+        Nv21.fromFrame(f, nv21)
+        val factor = if (job.maxWidth > 0) Nv21.downscaleFactor(w, job.maxWidth) else 1
+        if (factor <= 1) return Triple(nv21, w, h)
+        val sz = Nv21.downscaledSize(w, h, factor)
+        if (small.size < Nv21.size(sz[0], sz[1])) small = ByteArray(Nv21.size(sz[0], sz[1]))
+        Nv21.downscale(nv21, w, h, factor, small)
+        return Triple(small, sz[0], sz[1])
+    }
+
     private fun upload(job: Job) {
-        val bos = ByteArrayOutputStream(job.width * job.height / 4)
-        val yuv = YuvImage(job.nv21, ImageFormat.NV21, job.width, job.height, null)
-        if (!yuv.compressToJpeg(Rect(0, 0, job.width, job.height), job.quality.coerceIn(1, 100), bos)) {
+        val (buf, width, height) = toNv21(job)
+        val bos = ByteArrayOutputStream(width * height / 4)
+        val yuv = YuvImage(buf, ImageFormat.NV21, width, height, null)
+        if (!yuv.compressToJpeg(Rect(0, 0, width, height), job.quality.coerceIn(1, 100), bos)) {
             throw IOException("JPEG encoding failed")
         }
         val body = bos.toByteArray()

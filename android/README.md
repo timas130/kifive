@@ -25,15 +25,19 @@ android/
       layout/Layouts.kt       COCO-WholeBody-133 / Halpe-26 (identical to hub layouts.py)
       geometry/Geometry.kt    mmpose get_warp_matrix (rot = -theta), crop scale, letterbox, IoU, PersonBox
       image/YuvPlanes.kt      YUV_420_888 planes (row/pixel strides, I420/NV12/NV21)
-      image/AffineSampler.kt  bilinear affine YUV -> normalised NCHW (BT.601 full range), border value
-      image/Nv21.kt           strided planes -> NV21 for YuvImage, box downscale for previews
+      image/YuvFrame.kt       bulk heap copy of the planes (sampled by the pipeline, the detector thread, uploads)
+      image/AffineSampler.kt  bilinear affine YUV -> normalised NCHW (BT.601 full range), border value;
+                              reference (planes) and array (YuvFrame) samplers, bit-identical
+      image/Nv21.kt           strided planes / frame copy -> NV21 for YuvImage, box downscale for previews
       pose/SimCC.kt           SimCC decode with parabolic sub-bin refinement
       pose/Detections.kt      YOLOX end2end decode + box choice, keypoint tracker
-      pose/Pipeline.kt        TopDownPipeline (SPEC 4.7 steps 2-6) behind the ModelRunner interface
+      pose/Pipeline.kt        TopDownPipeline (SPEC 4.7 steps 2-6) behind the ModelRunner interface;
+                              synchronous detector (reference) or asynchronous on an executor (phone)
       pose/FrameFactory.kt    pipeline result + capture metadata -> FRAME
       pose/ModelMeta.kt       meta.json (SPEC 5.2), quantized variant ids
       pose/ModelVariants.kt   SoC -> HTP arch / fp16 table, a16w8 variant choice and NPU fallback
       pose/FrameSchedule.kt   per-mode model / FRAME rules, empty-scene detector rate, thermal backoff
+      stats/RollingStats.kt   medians / percentiles of recent stage times for STATUS and the UI
       camera/CameraMath.kt    Camera2 intrinsics -> OpenCV, stream rect / tap-to-focus region,
                               upright rotation from gravity, display mapping
       camera/CameraSession.kt focus / exposure locks that survive session rebuilds, reopen backoff
@@ -51,9 +55,10 @@ android/
       net/HubLink.kt               the one UDP socket, ping answers on the receive thread
       net/HubNetwork.kt            binds hub traffic to the hub's Wi-Fi/Ethernet network, low-latency Wi-Fi lock
       net/Discovery.kt             BEACON listener on 39501 with a MulticastLock
-      net/JpegUploader.kt          YuvImage JPEG + HTTP POST with X-KF-* headers
-      processing/FrameProcessor.kt processing thread (latest-frame mailbox, never blocks the camera)
-      system/DeviceSensors.kt      gravity -> upright rotation, battery / thermal
+      net/JpegUploader.kt          NV21 + YuvImage JPEG + HTTP POST with X-KF-* headers (upload thread)
+      processing/FrameProcessor.kt processing thread (latest-frame mailbox, never blocks the camera),
+                                   detector thread, per-stage timing
+      system/DeviceSensors.kt      gravity -> upright rotation, battery / battery saver / thermal
       ui/*.kt                      Compose: preview + overlay, status, controls, settings
 ```
 
@@ -73,6 +78,14 @@ export ANDROID_HOME=/opt/android-sdk
 The APK is `app/build/outputs/apk/debug/app-debug.apk` (~130 MB: the QNN runtime ships HTP
 skel libraries for v68...v85 and the 92 MB on-device graph compiler `libQnnHtpPrepare.so`).
 
+The debug APK is **not debuggable** (but `profileable`): ART turns off most compiler
+optimizations in debuggable apps, which makes the per-frame Kotlin work (YUV crop sampling,
+detector letterbox) several times slower and cost the first two-phone test most of its frame
+rate. For a debugger or `adb shell run-as`, build a debuggable APK with
+`./gradlew -Pkifive.debuggable=true :app:assembleDebug`; the status panel then warns, and STATUS
+reports `"debuggable": true`. `:app:assembleRelease` gives an equivalent APK
+(`app-release.apk`, also signed with the debug key).
+
 **Windows** (PowerShell): `gradlew.bat` needs `JAVA_HOME`; Android Studio's bundled JBR works.
 `adb` is in `<sdk>\platform-tools` (Android Studio's SDK is in `%LOCALAPPDATA%\Android\Sdk`),
 which is not on `PATH`:
@@ -88,7 +101,8 @@ $env:Path += ";$env:ANDROID_HOME\platform-tools"
 Running the `app` configuration from Android Studio needs none of this.
 
 **Real-model test** (optional): runs RTMW (+ YOLOX) through desktop ONNX Runtime on the fixture
-frame and compares with the fixture keypoints (< 1 px; in practice ~1e-4 px):
+frame and compares with the fixture keypoints (< 1 px; in practice ~1e-4 px), synchronously and
+with the detector on its own thread:
 
 ```bash
 KIFIVE_MODEL_DIR=/path/to/rtmw-dw-l-m_simcc-cocktail14_270e-256x192_20231122 \
@@ -99,6 +113,13 @@ KIFIVE_DET_MODEL=/path/to/yolox_tiny_.../end2end.onnx \
 `KIFIVE_MODEL_DIR` may be a hub model directory (`meta.json`, `pose.onnx`, `det.onnx`) or an
 extracted mmdeploy `onnx_sdk` zip (`end2end.onnx`). Without `KIFIVE_DET_MODEL` the fixture's
 detector output is used.
+
+**Desktop timings** (optional, print only): `KIFIVE_BENCH=1 [KIFIVE_DET_MODEL=...] ./gradlew
+:core:test --tests '*PerfBenchmarkTest*' --rerun` times the frame copy, pose crop, detector
+letterbox, NV21 repack and SimCC decode on a 1280x720 frame and the YOLOX detector on desktop ORT
+at 1/2/4 threads; `KIFIVE_BENCH=xint` runs the JVM interpreted (-Xint), a rough stand-in for a
+debuggable build. On a 2.3 GHz Xeon: crop 0.8 ms (old ByteBuffer sampler 1.7 ms; interpreted
+17 ms vs 114 ms), letterbox 3.0 ms (5.3; interpreted 47 vs 265), YOLOX-tiny 50 / 36 / 28 ms.
 
 ## Install and first run
 
@@ -193,10 +214,26 @@ The phone needs a model directory with `meta.json` (SPEC 5.2), `pose.onnx` and `
 
 Backends (Settings): **Auto** = QNN HTP, falling back to CPU (XNNPACK) with the reason shown in
 the status panel; **QNN HTP** = no fallback (an error is shown instead); **CPU**. The detector
-always runs on the CPU (XNNPACK); it runs on the first frame and every *detector interval*
-frames (default 30), otherwise the person box is tracked from the previous keypoints. While
-nobody is in view it runs at most every 100 ms in `track` mode and every 250 ms in the other
-modes (frames in between are sent as "no person").
+always runs on the CPU (XNNPACK, 2 threads) **on its own thread** ("kf-detect"), so it never
+delays a frame: the processing thread copies the frame (a bulk copy, < 1 ms) and goes on with
+the tracker box; a later frame uses the result (with nobody tracked its box, from the frame the
+detector ran on; while tracking it replaces the tracked box when they disagree, IoU < 0.5). It
+runs when nobody is tracked and every *detector interval* frames (default 30, once the previous
+run finished); otherwise the person box is tracked from the previous keypoints. When the
+tracker loses the person, the pose model keeps running on the last box ("hold", at most 300 ms)
+until a detector result decides. While nobody is in view it runs at most every 100 ms in `track`
+mode and every 250 ms in the other modes (frames in between are sent as "no person").
+
+The status panel shows the per-stage timing (medians over ~2 s): `frame` = processing-thread
+time per frame, `copy` (camera planes -> heap), `crop` (pose input sampling), `pose` (ORT
+`session.run`), `dec` (SimCC decode); the capture-time `interval` between processed frames
+(p50/p90/max, orange when the max exceeds 100 ms); the detector time (`input` = letterbox,
+`run` = ORT) and runs per second. STATUS sends the same numbers (`stats.frame_ms`, `copy_ms`,
+`sample_ms`, `pose_ms`, `decode_ms`, `det_ms`, `det_input_ms`, `det_run_ms`, `det_per_s`,
+`interval_p50_ms` / `_p90_ms` / `_max_ms`, `camera_fps`) plus `power_save` (battery saver),
+`sustained_perf`, `debuggable`, `thermal_headroom` and `model.detail`. Warnings: debuggable
+build, battery saver, battery <= 15 % and not charging. Settings -> *Sustained performance mode*
+(only where the device supports it) requests steady, lower clocks.
 
 ## Troubleshooting QNN
 
@@ -219,7 +256,13 @@ session detail (Settings -> Model) and any fallback reason.
 * First start with QNN compiles the graph on the NPU (can take tens of seconds; the UI says
   "creating session") and stores an EP-context model in `files/qnn_ctx/` keyed by model sha256,
   SoC, QNN and ORT versions; later starts only load it (much faster). To force a recompile:
-  `adb shell run-as app.kifive.capture rm -r files/qnn_ctx`.
+  `adb shell run-as app.kifive.capture rm -r files/qnn_ctx` (needs a debuggable build, see
+  "Build and test"), or reinstall the app after `adb uninstall app.kifive.capture`.
+* Slow frames: compare the status panel's `pose` with the NPU's few ms (RTMW-m on 8 Gen 3 / 8
+  Elite: expect ~2-6 ms). A large `crop` / `copy` / `dec` means slow CPU code (debuggable build,
+  battery saver, throttling); a large `pose` with `[qnn-htp]` means a slow NPU path (try the
+  *Performance mode* `burst`; `htp_performance_mode` is applied per thread on the first run).
+  `interval max` near 2 x the frame period is normal (a dropped camera frame).
 * NaNs / garbage keypoints on 8 Elite (v79+): try the a16w8 model (fp16 overflow).
 * Thermal throttling (status shows `thermal moderate/SEVERE`): from `moderate` on the app
   slows the empty-scene detector 4x and runs the model at most ~15 fps outside `track` mode,

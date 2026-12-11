@@ -108,11 +108,12 @@ function renderEngine(e) {
   const kv = [
     ["Fusion", `${fmt(e.tick_hz, 1)} Hz, ${e.calibrated ? (e.cameras.length + " cameras") : "not calibrated"}`],
     ["Step time", `${fmt(e.step_ms_p50, 2)} ms (p95 ${fmt(e.step_ms_p95, 2)})`],
-    ["Delay", `${fmt(e.delay_ms, 1)} ms (target ${fmt(e.delay_target_ms, 1)}; p90 latency + 1 frame + 5 ms)`],
+    ["Delay", `${fmt(e.delay_ms, 1)} ms (target ${fmt(e.delay_target_ms, 1)}; p90 latency + p90 frame interval + 5 ms${e.delay_limited ? `, limited: needs ${fmt(e.delay_need_ms, 0)}` : ""})`],
     ["Latency", `${fmt(e.latency_ms_p50, 1)} ms (p95 ${fmt(e.latency_ms_p95, 1)}) capture to output`],
     ["Proportions", e.proportions ? (e.proportions.frozen ? "frozen" : `${e.proportions.frames || 0} frames`) : "-"],
   ];
   $("engine-stats").innerHTML = kv.map(([k, v]) => `<div>${esc(k)}</div><div class="mono">${esc(v)}</div>`).join("");
+  $("engine-warnings").innerHTML = (e.warnings || []).map((w) => `<div class="pw ${esc(w.level)}">${esc(w.text)}</div>`).join("");
   const st = e.settings || {};
   setIfIdle($("delay-auto"), st.delay_ms == null, "checked");
   setIfIdle($("delay-ms"), String(st.delay_ms == null ? Math.round(e.delay_ms || 40) : st.delay_ms));
