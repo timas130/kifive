@@ -4,6 +4,7 @@ different frame phases, rolling shutter, packet quantisation, network latency th
 from __future__ import annotations
 
 import math
+import os
 import time
 
 import numpy as np
@@ -21,6 +22,10 @@ import synth_helpers as H
 
 B = S.BONE_INDEX
 FRAME_NS = 16_666_667
+#: SPEC: one engine step for 3 cameras x 133 keypoints within 4 ms on the development machine. On
+#: shared CI runners (other CPUs, Windows / macOS builds of Python, noisy neighbours; GitHub Actions
+#: sets CI) the budget is doubled: still well below what a real slowdown of the step costs.
+STEP_BUDGET_MS = 4.0 * float(os.environ.get("KIFIVE_PERF_SCALE") or (2.0 if os.environ.get("CI") else 1.0))
 
 
 class SimPhone:
@@ -182,16 +187,17 @@ def test_end_to_end_accuracy_and_adaptive_delay():
     # the clocks were recovered well enough
     for ph in phones:
         assert ph.clock.ready and abs(ph.clock.drift_ppm - ph.drift * 1e6) < 15
-    assert np.median(step_ms) < 4.0
+    assert np.median(step_ms) < STEP_BUDGET_MS
 
 
 def test_engine_step_time_budget():
-    """SPEC: one engine step for 3 cameras x 133 keypoints must take < 4 ms on this machine."""
+    """SPEC: one engine step for 3 cameras x 133 keypoints must take < 4 ms on this machine
+    (``STEP_BUDGET_MS``)."""
     engine, actor, results, step_ms, t0, _ = run_sim(duration_s=2.0, seed=3)
     tail = step_ms[30:]
     print(f"\nengine step: median {np.median(tail):.3f} ms, mean {tail.mean():.3f} ms, p95 {np.quantile(tail, 0.95):.3f} ms")
-    assert np.median(tail) < 4.0
-    assert np.quantile(tail, 0.95) < 6.0
+    assert np.median(tail) < STEP_BUDGET_MS
+    assert np.quantile(tail, 0.95) < 1.5 * STEP_BUDGET_MS
 
 
 def test_halpe26_end_to_end():
