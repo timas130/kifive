@@ -64,6 +64,10 @@ __all__ = [
     "read_zip_member",
     "build_meta",
     "cli_main",
+    "PRECISIONS",
+    "QUANTIZED_PRECISIONS",
+    "variant_id",
+    "split_variant_id",
 ]
 
 # --------------------------------------------------------------------------------------------
@@ -197,6 +201,32 @@ DETECTOR = ModelSpec(
 )
 
 DEFAULT_MODEL_ID = "rtmw-m-256"
+
+#: ``meta.json`` ``"precision"`` values (SPEC 5.2). A missing key means ``"fp32"``.
+PRECISIONS: tuple[str, ...] = ("fp32", "a16w8")
+#: Precisions produced by :mod:`kifive_hub.quantize`; such a model has the id
+#: ``<base_id>-<precision>`` and ``"base_id"`` in its ``meta.json``.
+QUANTIZED_PRECISIONS: tuple[str, ...] = ("a16w8",)
+
+
+def variant_id(base_id: str, precision: str = "a16w8") -> str:
+    """Model id of a quantized variant: ``<base_id>-<precision>`` (SPEC 5.2)."""
+    if precision not in QUANTIZED_PRECISIONS:
+        raise ValueError(f"unknown quantized precision {precision!r}; "
+                         f"known: {', '.join(QUANTIZED_PRECISIONS)}")
+    vid = f"{base_id}-{precision}"
+    _check_model_id(vid)
+    return vid
+
+
+def split_variant_id(model_id: str) -> tuple[str, str]:
+    """``(base_id, precision)`` of a model id: ``"rtmw-m-256-a16w8"`` ->
+    ``("rtmw-m-256", "a16w8")``; ids without a precision suffix are fp32 base ids."""
+    for p in QUANTIZED_PRECISIONS:
+        suffix = "-" + p
+        if model_id.endswith(suffix) and len(model_id) > len(suffix):
+            return model_id[: -len(suffix)], p
+    return model_id, "fp32"
 
 
 class ModelFetchError(RuntimeError):
@@ -810,7 +840,8 @@ def fetch(model_id: str, data_dir: Path | str, force: bool = False,
 
 def list_local(data_dir: Path | str) -> list[dict]:
     """``meta.json`` objects of all complete local models (catalogue order first, then any
-    other ids alphabetically)."""
+    other ids alphabetically). Quantized variants (``meta["base_id"]``, made by
+    :func:`kifive_hub.quantize.quantize`) are listed right after their base model."""
     root = models_root(data_dir)
     if not root.is_dir():
         return []
@@ -822,7 +853,18 @@ def list_local(data_dir: Path | str) -> list[dict]:
             continue
         found[d.name] = load_meta(d)
     order = {mid: i for i, mid in enumerate(CATALOG)}
-    return [found[k] for k in sorted(found, key=lambda k: (order.get(k, len(order)), k))]
+    prec_rank = {p: i for i, p in enumerate(PRECISIONS)}
+
+    def key(mid: str) -> tuple:
+        meta = found[mid]
+        base = meta.get("base_id")
+        if not isinstance(base, str) or not base:
+            base = mid
+        prec = meta.get("precision", "fp32")
+        rank = 0 if base == mid else 1 + prec_rank.get(prec, len(prec_rank))
+        return (order.get(base, len(order)), base, rank, mid)
+
+    return [found[k] for k in sorted(found, key=key)]
 
 
 def index_json(data_dir: Path | str) -> dict:
@@ -893,7 +935,11 @@ def cli_main(argv: Sequence[str] | None = None, data_dir: Path | str | None = No
 
     ``list [--json]`` shows the catalogue and which models are present locally;
     ``fetch [ids...] [--all] [--force] [--cache-dir DIR] [--no-verify]`` fetches models (the
-    default model when no id is given). The data dir is ``--data-dir``, else the
+    default model when no id is given);
+    ``quantize <base_id> [--images DIR] [--samples N] [--eval N] [--weight-type uint8|int8]
+    [--upright DEG] [--seed S] [--force] [--cache-dir DIR] [--htp-check [SOCS]]
+    [--htp-eval N]`` makes the a16w8 QDQ variant ``<base_id>-a16w8`` for the phone NPU
+    (:func:`kifive_hub.quantize.quantize`). The data dir is ``--data-dir``, else the
     ``data_dir`` argument (the app passes its configured data dir), else ``$KIFIVE_DATA_DIR``,
     else ``./kifive-data``. Returns a process exit code.
     """
@@ -912,10 +958,46 @@ def cli_main(argv: Sequence[str] | None = None, data_dir: Path | str | None = No
                               "<data-dir>/model-cache)")
     p_fetch.add_argument("--no-verify", action="store_true",
                          help="skip the ONNX Runtime comparison with the original model")
+    p_q = sub.add_parser(
+        "quantize", help="make the a16w8 (QDQ) variant of a model for the phone NPU",
+        description="Quantize a pose model to uint16 activations / 8-bit weights (QDQ) for "
+                    "ONNX Runtime's QNN HTP backend. Writes <data-dir>/models/<base_id>-a16w8 "
+                    "(pose.onnx, det.onnx, meta.json with the held-out accuracy in "
+                    "'quant_eval').")
+    p_q.add_argument("base_id", help="fp32 model to quantize (fetched first if missing)")
+    p_q.add_argument("--images", type=Path, default=None,
+                     help="directory of JPEG/PNG images showing people (calibration frames, "
+                          "phone snapshots); default / fallback: the demo images inside the "
+                          "cached model zips, augmented")
+    p_q.add_argument("--samples", type=int, default=None,
+                     help="number of calibration crops (default 200)")
+    p_q.add_argument("--eval", type=int, default=None, dest="num_eval",
+                     help="number of held-out crops for the accuracy report (default 48)")
+    p_q.add_argument("--weight-type", choices=("uint8", "int8"), default=None,
+                     help="weight type, per-channel for Conv (default uint8; int8 = symmetric)")
+    p_q.add_argument("--upright", type=float, default=None,
+                     help="upright rotation (deg, SPEC 4.7) of the person in all --images; "
+                          "default: detected per image from 0/90/180/270")
+    p_q.add_argument("--seed", type=int, default=None, help="augmentation seed (default 0)")
+    p_q.add_argument("--force", action="store_true",
+                     help="re-quantize even if an up-to-date variant exists")
+    p_q.add_argument("--cache-dir", type=Path, default=None,
+                     help="zip cache (base model fetch + demo images; default: "
+                          "$KIFIVE_MODEL_CACHE or <data-dir>/model-cache)")
+    p_q.add_argument("--htp-check", nargs="?", const="30,43", default=None, metavar="SOCS",
+                     help="also compile the result for the Hexagon HTP of these QNN soc_model "
+                          "ids (default 30,43 = v68 Snapdragon 888, v73 8 Gen 2); needs the "
+                          "onnxruntime-qnn wheel")
+    p_q.add_argument("--htp-eval", type=int, default=None, metavar="N",
+                     help="with --htp-check: also run N held-out crops on the x86 HTP "
+                          "simulator per SoC (slow, ~4 s per crop)")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     ddir = Path(args.data_dir or data_dir or _default_data_dir())
     out = sys.stdout
+
+    if args.cmd == "quantize":
+        return _cli_quantize(args, ddir, out)
 
     if args.cmd == "list":
         local = {m["id"]: m for m in list_local(ddir)}
@@ -923,19 +1005,21 @@ def cli_main(argv: Sequence[str] | None = None, data_dir: Path | str | None = No
             out.write(json.dumps({"models": list(local.values())}, indent=2) + "\n")
             return 0
         out.write(f"models in {models_root(ddir)}:\n")
-        out.write(f"  {'id':<20} {'layout':<7} {'input':<8} {'local':<10} name\n")
+        out.write(f"  {'id':<{_ID_W}} {'layout':<7} {'input':<8} {'local':<10} name\n")
         for mid, spec in CATALOG.items():
             m = local.get(mid)
             status = _human(m["pose"]["size"]) if m else "-"
             mark = "*" if mid == DEFAULT_MODEL_ID else " "
-            out.write(f"{mark} {mid:<20} {spec.layout_id:<7} "
+            out.write(f"{mark} {mid:<{_ID_W}} {spec.layout_id:<7} "
                       f"{spec.input_w}x{spec.input_h:<4} {status:<10} {spec.name}\n")
         for mid, m in local.items():
             if mid not in CATALOG:
-                out.write(f"  {mid:<20} {m.get('layout_id', '?')!s:<7} "
+                out.write(f"  {mid:<{_ID_W}} {m.get('layout_id', '?')!s:<7} "
                           f"{m['pose']['input_w']}x{m['pose']['input_h']:<4} "
-                          f"{_human(m['pose']['size']):<10} {m.get('name', '')} (not in catalogue)\n")
-        out.write("(* = default; fetch with: kifive-hub models fetch <id>)\n")
+                          f"{_human(m['pose']['size']):<10} {m.get('name', '')} "
+                          f"{_variant_note(m)}\n")
+        out.write("(* = default; fetch with: kifive-hub models fetch <id>; "
+                  "NPU variant: kifive-hub models quantize <id>)\n")
         return 0
 
     ids: list[str] = list(CATALOG) if args.all else (args.ids or [DEFAULT_MODEL_ID])
@@ -943,6 +1027,11 @@ def cli_main(argv: Sequence[str] | None = None, data_dir: Path | str | None = No
     if unknown:
         sys.stderr.write(f"unknown model id(s): {', '.join(unknown)}; "
                          f"known: {', '.join(CATALOG)}\n")
+        for i in unknown:
+            base, prec = split_variant_id(i)
+            if prec != "fp32" and base in CATALOG:
+                sys.stderr.write(f"  {i} is a quantized variant: "
+                                 f"kifive-hub models quantize {base}\n")
         return 2
     rc = 0
     for mid in ids:
@@ -958,6 +1047,98 @@ def cli_main(argv: Sequence[str] | None = None, data_dir: Path | str | None = No
         meta = load_meta(d)
         out.write(f"  ok: {d} (pose {_human(meta['pose']['size'])}, "
                   f"sha256 {meta['pose']['sha256'][:12]}...)\n")
+    return rc
+
+
+#: Width of the id column of ``models list`` (fits "rtmpose-m-halpe26-a16w8").
+_ID_W = 24
+#: ``models quantize`` warns when the held-out median / p95 keypoint difference to fp32
+#: (model-input pixels) exceeds these.
+_QUANT_WARN_MEDIAN_PX = 1.0
+_QUANT_WARN_P95_PX = 5.0
+
+
+def _variant_note(meta: dict) -> str:
+    """List annotation of a model that is not in the catalogue."""
+    base = meta.get("base_id")
+    if not base:
+        return "(not in catalogue)"
+    note = f"({meta.get('precision', '?')} of {base}"
+    ev = meta.get("quant_eval")
+    if isinstance(ev, dict) and "median_px" in ev and "p95_px" in ev:
+        note += f"; held-out error median {ev['median_px']:.2f} px, p95 {ev['p95_px']:.2f} px"
+    return note + ")"
+
+
+def _cli_quantize(args: argparse.Namespace, ddir: Path, out: Any) -> int:
+    """``kifive-hub models quantize``: see :func:`kifive_hub.quantize.quantize`."""
+    from . import quantize as q  # local import: quantize imports this module
+
+    kwargs: dict[str, Any] = {}
+    for name, key in (("samples", "num_samples"), ("num_eval", "num_eval"),
+                      ("weight_type", "weight_type"), ("upright", "upright_deg"),
+                      ("seed", "seed")):
+        value = getattr(args, name)
+        if value is not None:
+            kwargs[key] = value
+    if args.htp_check:
+        kwargs["htp_socs"] = [s.strip() for s in str(args.htp_check).split(",") if s.strip()]
+        if args.htp_eval is not None:
+            kwargs["htp_eval_crops"] = args.htp_eval
+    try:
+        vid = variant_id(args.base_id)
+    except ValueError as e:
+        sys.stderr.write(f"error: {e}\n")
+        return 2
+    out.write(f"quantizing {args.base_id} -> {vid} ...\n")
+    out.flush()
+    try:
+        d = q.quantize(args.base_id, ddir, images=args.images, force=args.force,
+                       cache_dir=args.cache_dir, progress=_CliProgress(), **kwargs)
+    except KeyError as e:
+        sys.stderr.write(f"error: {e.args[0] if e.args else e}\n")
+        return 2
+    except (q.QuantizeError, ModelFetchError, OSError, ValueError) as e:
+        sys.stderr.write(f"error: {args.base_id}: {e}\n")
+        return 1
+    meta = load_meta(d)
+    ev = meta.get("quant_eval", {})
+    out.write(f"  ok: {d} (pose {_human(meta['pose']['size'])}, "
+              f"sha256 {meta['pose']['sha256'][:12]}...)\n")
+    if ev:
+        med, p95 = ev.get("median_px"), ev.get("p95_px")
+        out.write(f"  held-out keypoint difference to fp32 ({ev.get('crops')} crops, "
+                  f"{ev.get('split')}): median {med if med is not None else float('nan'):.3f} "
+                  f"px, p95 {p95 if p95 is not None else float('nan'):.3f} px in "
+                  "model-input pixels\n")
+        if (med is not None and med > _QUANT_WARN_MEDIAN_PX) or \
+                (p95 is not None and p95 > _QUANT_WARN_P95_PX):
+            sys.stderr.write(
+                f"warning: {d.name} differs noticeably from the fp32 model; use it only "
+                "where fp32 cannot run (HTP v68: Snapdragon 888 / 778G) and prefer "
+                f"{args.base_id} (fp16 on the HTP) on v69 and newer\n")
+    try:
+        source = json.loads((d / "source.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        source = {}
+    calib = source.get("calibration", {})
+    if calib.get("fallback_reason"):
+        sys.stderr.write(f"warning: {calib['fallback_reason']}\n")
+    rc = 0
+    for soc, r in (source.get("htp") or {}).items():
+        if r.get("ok"):
+            line = (f"  HTP soc {soc} ({r.get('htp_arch', '?')}): compiled, context "
+                    f"{_human(r.get('context_bytes', 0))} in {r.get('seconds', 0):.1f} s")
+            if r.get("sim_eval"):
+                se = r["sim_eval"]
+                line += (f"; simulator vs fp32 CPU: median {se['median_px']:.3f} px, "
+                         f"p95 {se['p95_px']:.3f} px ({se['crops']} crops)")
+            out.write(line + "\n")
+        elif r.get("skipped"):
+            out.write(f"  HTP soc {soc}: not checked ({r.get('error')})\n")
+        else:
+            out.write(f"  HTP soc {soc} ({r.get('htp_arch', '?')}): FAILED: {r.get('error')}\n")
+            rc = 1
     return rc
 
 

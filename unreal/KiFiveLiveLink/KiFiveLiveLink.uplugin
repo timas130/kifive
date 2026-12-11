@@ -1,0 +1,36 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "KiFive Live Link",
+	"Description": "Live Link source for the KiFive markerless multi-phone motion capture hub: receives solved skeletons (64 UE5 Mannequin-named bones) and ARKit face curves over UDP (KFLL, port 39600), plus a humanoid retarget asset to drive UE5 Mannequin / MetaHuman bodies directly.",
+	"Category": "Animation",
+	"CreatedBy": "kifive",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"EnabledByDefault": true,
+	"Modules": [
+		{
+			"Name": "KiFiveLiveLink",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		},
+		{
+			"Name": "KiFiveLiveLinkEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "LiveLink",
+			"Enabled": true
+		}
+	]
+}

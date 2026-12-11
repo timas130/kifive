@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kifive hub</title>
+<link rel="icon" href="/favicon.ico" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">ki<span>five</span> hub</div>
+  <div class="hubinfo"><span id="conn" class="dot"></span><span id="hubname">connecting ...</span></div>
+  <div class="spacer"></div>
+  <div class="segmented" id="modes" title="Mode of all phones">
+    <button data-mode="idle">Idle</button>
+    <button data-mode="preview">Preview</button>
+    <button data-mode="track">Track</button>
+    <button data-mode="calibrate">Calibrate</button>
+  </div>
+  <button id="rec" class="rec" title="Record the raw phone data (.kfrec) for replay">Record</button>
+  <span id="recinfo" class="muted mono small"></span>
+</header>
+
+<main>
+  <section class="card viewcard">
+    <h2>3D view <span class="grow"></span>
+      <label class="small"><input type="checkbox" id="opt-joints" checked> keypoints</label>
+      <label class="small"><input type="checkbox" id="opt-frusta" checked> cameras</label>
+      <label class="small"><input type="checkbox" id="opt-follow"> follow</label>
+      <button class="tiny" id="view-reset">Reset view</button>
+    </h2>
+    <div class="viewwrap">
+      <canvas id="view3d"></canvas>
+      <div class="overlay" id="view-overlay"></div>
+      <div class="legend">confidence low <i></i> high &nbsp; drag: orbit, shift/right-drag: pan, wheel: zoom</div>
+    </div>
+    <div class="curves" id="curves"></div>
+  </section>
+
+  <div class="side">
+    <section class="card" id="engine-card">
+      <h2>Engine</h2>
+      <div class="kv" id="engine-stats"></div>
+      <div class="row"><span class="lbl">Delay</span>
+        <label class="small"><input type="checkbox" id="delay-auto" checked> adaptive</label>
+        <input type="range" id="delay-ms" min="10" max="150" step="1" value="40"><span id="delay-val" class="mono small"></span></div>
+      <div class="row"><span class="lbl">Filter strength</span>
+        <input type="range" id="filter" min="-2" max="2" step="0.05" value="0"><span id="filter-val" class="mono small"></span></div>
+      <div class="row"><span class="lbl">Proportions</span>
+        <select id="prop-mode"><option value="standard">standard (Manny)</option><option value="actor">actor</option></select>
+        <button id="capture-props" title="Actor stands in an A/T-pose for 3 s">Capture</button></div>
+      <div class="row"><span class="lbl">Face</span>
+        <button id="neutral-face" title="Actor keeps a relaxed face for 1 s">Neutral face</button>
+        <button id="reset-engine" class="danger" title="Forget filters, proportions and face ranges">Reset tracking</button></div>
+    </section>
+
+    <section class="card" id="outputs-card">
+      <h2>Outputs</h2>
+      <h3>Live Link (Unreal)</h3>
+      <div class="row"><label><input type="checkbox" id="ll-en"> enabled</label>
+        <input type="text" id="ll-host" placeholder="host"><input type="number" id="ll-port" min="1" max="65535"></div>
+      <div class="row"><span class="lbl">Subjects</span><input type="text" id="ll-subject"><input type="text" id="ll-face" placeholder="(no face subject)"></div>
+      <div class="row"><button id="ll-apply" class="primary">Apply</button><span id="ll-stats" class="muted small mono"></span></div>
+      <h3 style="margin-top:10px">VMC (OSC)</h3>
+      <div class="row"><label><input type="checkbox" id="vmc-en"> enabled</label>
+        <input type="text" id="vmc-host" placeholder="host"><input type="number" id="vmc-port" min="1" max="65535"></div>
+      <div class="row"><label class="small"><input type="checkbox" id="vmc-ps"> ARKit names (perfect sync)</label>
+        <button id="vmc-apply" class="primary">Apply</button><span id="vmc-stats" class="muted small mono"></span></div>
+    </section>
+
+    <section class="card" id="rec-card">
+      <h2>Recordings</h2>
+      <div id="rec-list" class="small"></div>
+      <div class="muted small">Replay: <span class="mono">kifive-hub replay NAME.kfrec</span></div>
+    </section>
+  </div>
+
+  <section class="card wide">
+    <h2>Phones <span class="grow"></span><span id="phones-summary" class="muted"></span></h2>
+    <div class="tablewrap">
+      <table>
+        <thead><tr>
+          <th>Phone</th><th>State</th><th>FPS</th><th>Infer ms</th><th>Loss</th><th>Latency p50/p90</th>
+          <th>Clock offset / RTT / drift</th><th>Thermal</th><th>Battery</th><th>Model</th><th>Last frame</th>
+          <th>Calibration</th><th>Actions</th>
+        </tr></thead>
+        <tbody id="phones"></tbody>
+      </table>
+    </div>
+    <div id="phones-empty" class="empty">No phones yet. Start the kifive app on the phones (same Wi-Fi) or run
+      <span class="mono">kifive-hub sim</span> / <span class="mono">kifive-hub virtual-phone</span>.</div>
+  </section>
+
+  <section class="card wide">
+    <h2>Camera previews <span class="grow"></span><span class="muted small">2D keypoints of the frame captured with each image</span>
+      <label class="small"><input type="checkbox" id="opt-upright" checked> upright</label></h2>
+    <div class="previews" id="previews"></div>
+    <div id="previews-empty" class="empty">Previews appear in Preview, Track and Calibrate mode.</div>
+  </section>
+
+  <section class="card wide" id="calib-card">
+    <h2>Calibration <span class="grow"></span><span id="calib-board" class="muted small"></span></h2>
+    <div class="steps">
+      <div class="step" data-step="intrinsics">
+        <h3>1 &middot; Intrinsics</h3>
+        <p>Hold the board close to each phone: fill the image, reach the corners, tilt 30-50&deg;.</p>
+        <div class="row"><button class="primary" data-act="step" data-arg="intrinsics">Start capture</button>
+          <button data-act="intrinsics">Compute</button><button class="tiny" data-act="reset" data-arg="intrinsics">Reset</button></div>
+      </div>
+      <div class="step" data-step="extrinsics">
+        <h3>2 &middot; Extrinsics</h3>
+        <p>Hold the board still (about 1 s) at many places, each seen by two or more phones.</p>
+        <div class="row"><button class="primary" data-act="step" data-arg="extrinsics">Start capture</button>
+          <button data-act="extrinsics">Compute</button><button class="tiny" data-act="reset" data-arg="extrinsics">Reset</button></div>
+        <div class="small muted" id="ext-groups"></div>
+      </div>
+      <div class="step" data-step="floor">
+        <h3>3 &middot; Floor</h3>
+        <p>Lay the board flat on the floor, printed side up (origin = its corner) - or walk around in Track mode.</p>
+        <div class="row"><button class="primary" data-act="step" data-arg="floor">Start capture</button>
+          <button data-act="floor">Set from board</button></div>
+        <div class="row"><button data-act="feet" title="Walk around the volume in Track mode">Floor from feet</button>
+          <button data-act="refine" title="Optional: refine the camera poses from 30 s of tracking">Refine (30 s)</button>
+          <button class="tiny" data-act="cancel_capture">Cancel</button></div>
+        <div class="small muted" id="capture-info"></div>
+      </div>
+      <div class="step" data-step="save">
+        <h3>4 &middot; Save</h3>
+        <p id="calib-inuse" class="mono small"></p>
+        <div class="row"><button class="primary" data-act="save">Save &amp; use</button>
+          <button data-act="step" data-arg="idle">Stop capture</button>
+          <button data-act="revert" title="Reload calibration.json">Revert</button>
+          <a class="btn" href="/api/calibration/file" download="calibration.json">Download</a></div>
+      </div>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Phone</th><th>Image</th><th>Received / detected</th><th>Frames (intr / extr / floor)</th>
+          <th>Views</th><th>Coverage</th><th>Intrinsics RMS</th><th>fx</th><th>Extrinsics RMS</th><th>Hints</th><th></th></tr></thead>
+        <tbody id="calib-cams"></tbody>
+      </table>
+    </div>
+    <div class="msg" id="calib-msg"></div>
+  </section>
+</main>
+
+<div id="toast"></div>
+<script src="/static/view3d.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

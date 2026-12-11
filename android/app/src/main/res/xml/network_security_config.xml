@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The hub is a PC on the local network addressed by IP (http://<ip>:39580): plain HTTP for
+     JPEG uploads and model downloads (models are sha256-verified). -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

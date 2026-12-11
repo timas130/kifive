@@ -1,0 +1,393 @@
+"""Fusion engine (SPEC 7, 12): buffers -> interpolate -> triangulate -> filter -> solve -> curves.
+
+``FusionEngine`` is pure (no IO, no clocks of its own): the app calls :meth:`FusionEngine.on_frame`
+for every decoded FRAME (with the capture time already mapped to hub time by the phone's
+``ClockModel``) and :meth:`FusionEngine.step` at the output rate with the current hub time.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import asdict, dataclass, fields
+
+import numpy as np
+
+from .buffer import DelayController, SyncBuffers
+from .calibration.store import Calibration
+from .face import FaceConfig, FaceSolver, FaceView
+from .filters import OneEuroFilter
+from .layouts import FACE0, Layout, get_layout
+from .protocol import FramePacket
+from .skeleton import BONE_INDEX, CURVE_NAMES, FACE_CURVE_NAMES, NUM_BONES, ProportionsEstimator
+from .solver import PoseSolver, SolverConfig
+from .triangulation import TriangulationConfig, Triangulator
+
+__all__ = ["EngineConfig", "PoseResult", "FusionEngine"]
+
+
+@dataclass
+class EngineConfig:
+    """All fusion tunables (SPEC section 7). Flat so that ``hub.toml`` maps onto it directly."""
+
+    output_fps: float = 60.0
+    # 7.2 buffers and delay
+    buffer_horizon_s: float = 1.5
+    delay_min_ms: float = 15.0
+    delay_max_ms: float = 150.0
+    delay_margin_ms: float = 5.0
+    delay_initial_ms: float = 40.0
+    delay_percentile: float = 90.0
+    delay_rise_tau_s: float = 0.25
+    delay_fall_tau_s: float = 3.0
+    interp_max_gap_frames: float = 2.5
+    hold_max_frames: float = 1.0
+    hold_conf_factor: float = 0.7
+    # 7.3 triangulation
+    min_conf: float = 0.3
+    max_reproj_px: float | None = None
+    max_reproj_min_px: float = 12.0
+    max_reproj_diag_frac: float = 0.02
+    two_view_reject_factor: float = 3.0
+    swap_repair: bool = True
+    swap_min_ratio: float = 0.40
+    swap_min_px: float = 8.0
+    swap_hysteresis: int = 3
+    # 7.4 filtering (min_cutoff Hz, beta); beta acts on speed in units of metres * speed_scale
+    filter_body_min_cutoff: float = 1.2
+    filter_body_beta: float = 0.05
+    filter_hands_min_cutoff: float = 2.0
+    filter_hands_beta: float = 0.02
+    filter_face_min_cutoff: float = 1.5
+    filter_face_beta: float = 0.01
+    filter_d_cutoff: float = 1.0
+    filter_speed_scale: float = 1000.0
+    hold_missing_ms: float = 150.0
+    # 7.5 proportions
+    proportions_mode: str = "standard"        # "standard" | "actor"
+    proportions_frames: int = 300
+    proportions_capture_s: float = 3.0
+    # 7.6 solver
+    ill_conditioned: float = 0.15
+    decay_s: float = 0.5
+    clavicle_limit_deg: float = 25.0
+    foot_ik: bool = True
+    contact_height: float = 0.12
+    contact_speed: float = 0.25
+    contact_release_margin: float = 0.03
+    contact_release_speed: float = 0.5
+    contact_blend_s: float = 0.15
+    max_pelvis_drop: float = 0.15
+    # 7.7 face
+    face_enabled: bool = True
+    face_mirror: bool = False
+    face_min_conf: float = 0.3
+    face_filter_min_cutoff: float = 2.0
+    face_filter_beta: float = 1.0
+    face_neutral_capture_s: float = 1.0
+    face_deadzone: float = 0.08
+
+    # ------------------------------------------------------------------ helpers
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "EngineConfig":
+        """Build from a mapping, ignoring unknown keys."""
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in (d or {}).items() if k in names})
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def triangulation_config(self) -> TriangulationConfig:
+        return TriangulationConfig(
+            min_conf=self.min_conf, max_reproj_px=self.max_reproj_px,
+            max_reproj_min_px=self.max_reproj_min_px, max_reproj_diag_frac=self.max_reproj_diag_frac,
+            two_view_reject_factor=self.two_view_reject_factor, swap_repair=self.swap_repair,
+            swap_min_ratio=self.swap_min_ratio, swap_min_px=self.swap_min_px,
+            swap_hysteresis=self.swap_hysteresis)
+
+    def solver_config(self) -> SolverConfig:
+        return SolverConfig(
+            ill_conditioned=self.ill_conditioned, decay_s=self.decay_s,
+            clavicle_limit_deg=self.clavicle_limit_deg, proportions_mode=self.proportions_mode,
+            foot_ik=self.foot_ik, contact_height=self.contact_height, contact_speed=self.contact_speed,
+            contact_release_margin=self.contact_release_margin,
+            contact_release_speed=self.contact_release_speed, contact_blend_s=self.contact_blend_s,
+            max_pelvis_drop=self.max_pelvis_drop)
+
+    def face_config(self) -> FaceConfig:
+        return FaceConfig(enabled=self.face_enabled, mirror=self.face_mirror, min_conf=self.face_min_conf,
+                          filter_min_cutoff=self.face_filter_min_cutoff, filter_beta=self.face_filter_beta,
+                          neutral_capture_s=self.face_neutral_capture_s, deadzone=self.face_deadzone)
+
+
+@dataclass
+class PoseResult:
+    timestamp_ns: int
+    joints_w: np.ndarray          # (K, 3) filtered keypoints in world metres (NaN when invalid)
+    joint_conf: np.ndarray        # (K,)
+    views_used: np.ndarray        # (K,) int
+    bone_local_rot: np.ndarray    # (B, 4) wxyz, world-frame convention (SPEC 2.1)
+    bone_local_pos: np.ndarray    # (B, 3) metres
+    bone_global_rot: np.ndarray   # (B, 4)
+    bone_global_pos: np.ndarray   # (B, 3)
+    curves: dict[str, float]
+    contacts: tuple[bool, bool]
+    per_camera: dict[str, dict]   # device_id -> {"used": bool, "reproj_px": float, "swapped": bool, ...}
+    layout_id: int = 1
+    delay_ns: int = 0
+    valid: np.ndarray | None = None        # (K,) bool
+    bone_observed: np.ndarray | None = None  # (B,) bool
+    root_scale: float = 1.0
+    compute_ms: float = 0.0
+
+    @property
+    def curve_values(self) -> list[float]:
+        """Values in ``skeleton.CURVE_NAMES`` order."""
+        return [float(self.curves.get(n, 0.0)) for n in CURVE_NAMES]
+
+    def to_json(self, include_joints: bool = True) -> dict:
+        """Compact JSON-able form (dashboard WebSocket)."""
+        out = {
+            "t": self.timestamp_ns / 1e9,
+            "bones_pos": np.round(self.bone_global_pos, 4).tolist(),
+            "bones_rot": np.round(self.bone_global_rot, 5).tolist(),
+            "curves": {k: round(float(v), 4) for k, v in self.curves.items()},
+            "contacts": list(self.contacts),
+        }
+        if include_joints:
+            j = np.where(np.isfinite(self.joints_w), np.round(self.joints_w, 4), None)
+            out["joints"] = j.tolist()
+            out["conf"] = np.round(self.joint_conf, 3).tolist()
+        return out
+
+
+class FusionEngine:
+    """Multi-phone fusion pipeline for one actor."""
+
+    def __init__(self, cfg: EngineConfig | None = None, calibration: Calibration | None = None,
+                 layout_id: int = 1) -> None:
+        self.cfg = cfg or EngineConfig()
+        self.layout: Layout = get_layout(layout_id)
+        K = self.layout.num_kpts
+        c = self.cfg
+        self.buffers = SyncBuffers(
+            K, horizon_ns=int(c.buffer_horizon_s * 1e9),
+            delay=DelayController(c.delay_min_ms, c.delay_max_ms, c.delay_margin_ms, c.delay_initial_ms,
+                                  c.delay_rise_tau_s, c.delay_fall_tau_s, c.delay_percentile),
+            max_gap_frames=c.interp_max_gap_frames, hold_frames=c.hold_max_frames,
+            hold_conf_factor=c.hold_conf_factor)
+        mc, beta = self._filter_params()
+        self.filter = OneEuroFilter(K, 3, min_cutoff=mc, beta=beta, d_cutoff=c.filter_d_cutoff,
+                                    speed_scale=c.filter_speed_scale, hold_ns=int(c.hold_missing_ms * 1e6),
+                                    default_dt_s=1.0 / max(c.output_fps, 1.0))
+        self.solver = PoseSolver(self.layout, c.solver_config())
+        self.face = FaceSolver(c.face_config())
+        self.proportions = ProportionsEstimator(self.layout, c.proportions_frames, c.proportions_capture_s)
+        self.calibration: Calibration | None = None
+        self.triangulator: Triangulator | None = None
+        self._image_size: dict[str, tuple[int, int]] = {}
+        self._frames_wrong_layout = 0
+        self._frames_total = 0
+        self._last_conf = np.zeros(K)
+        self._last_result: PoseResult | None = None
+        self._steps = 0
+        self._step_ms = 0.0
+        self._step_ms_max = 0.0
+        self._kp = None
+        body = [i for i in self.layout.body_indices if i < 17] or list(range(min(17, K)))
+        self._body17 = np.array(body, dtype=np.intp)
+        self._face_idx = np.arange(FACE0, FACE0 + 68) if self.layout.id == 1 else None
+        self._nose = self.layout.idx("nose")
+        self.set_calibration(calibration)
+
+    # ------------------------------------------------------------------ setup
+    def _filter_params(self) -> tuple[np.ndarray, np.ndarray]:
+        c = self.cfg
+        K = self.layout.num_kpts
+        mc = np.full(K, c.filter_body_min_cutoff)
+        beta = np.full(K, c.filter_body_beta)
+        for g in ("left_hand", "right_hand"):
+            idx = list(self.layout.group(g))
+            mc[idx] = c.filter_hands_min_cutoff
+            beta[idx] = c.filter_hands_beta
+        idx = list(self.layout.group("face"))
+        mc[idx] = c.filter_face_min_cutoff
+        beta[idx] = c.filter_face_beta
+        return mc, beta
+
+    def set_calibration(self, calibration: Calibration | None) -> None:
+        """Install (or remove) the calibration; rebuilds the triangulator."""
+        self.calibration = calibration
+        if calibration is None or len(calibration.cameras) < 2:
+            self.triangulator = None
+            self._kp = None
+            return
+        self.triangulator = Triangulator(calibration.cameras, self.layout, self.cfg.triangulation_config())
+        self._kp = np.zeros((len(calibration.cameras), self.layout.num_kpts, 3), dtype=np.float32)
+
+    @property
+    def delay_ns(self) -> int:
+        return int(round(self.buffers.delay.delay_ns))
+
+    # ------------------------------------------------------------------ input
+    def on_frame(self, pkt: FramePacket, t_capture_hub_ns: int, t_recv_hub_ns: int) -> None:
+        """Buffer one FRAME. ``t_capture_hub_ns`` = effective capture time mapped to hub time."""
+        self._frames_total += 1
+        if pkt.layout_id != self.layout.id or pkt.kpts.shape[0] != self.layout.num_kpts:
+            self._frames_wrong_layout += 1
+            return
+        kpts = pkt.kpts
+        if not pkt.has_person:
+            kpts = np.array(kpts, dtype=np.float32, copy=True)
+            kpts[:, 2] = 0.0
+        size = (int(pkt.image_w), int(pkt.image_h))
+        self._image_size[pkt.device_id] = size
+        self.buffers.push(pkt.device_id, int(t_capture_hub_ns), kpts, int(t_recv_hub_ns), size)
+
+    # ------------------------------------------------------------------ actions
+    def capture_proportions(self) -> None:
+        """Dashboard "capture proportions": actor holds an A/T-pose for ``proportions_capture_s``."""
+        self.proportions.capture(None)
+
+    def reset_face_neutral(self) -> None:
+        """Dashboard "neutral face": relearn the face ranges (neutral captured over ~1 s)."""
+        self.face.reset_neutral(None)
+
+    def reset(self) -> None:
+        """Forget all motion state (buffers, filters, solver, face, proportions, swap states)."""
+        self.buffers.clear()
+        self.filter.reset()
+        self.solver.reset()
+        self.face.reset()
+        self.proportions.reset()
+        if self.triangulator is not None:
+            self.triangulator.reset()
+        self._last_conf[:] = 0.0
+        self._last_result = None
+
+    # ------------------------------------------------------------------ tick
+    def step(self, now_ns: int) -> PoseResult | None:
+        """Produce the pose at ``T = now - delay``; ``None`` until calibrated and >= 2 views."""
+        t_start = time.perf_counter()
+        now_ns = int(now_ns)
+        delay = self.buffers.update_delay(now_ns)
+        T = now_ns - delay
+        tri_obj = self.triangulator
+        if tri_obj is None:
+            return None
+        cams = self.calibration.cameras
+        kp = self._kp
+        kp[:] = 0.0
+        active = np.zeros(len(cams), dtype=bool)
+        modes: list[str] = []
+        size_ok: list[bool] = []
+        for ci, cam in enumerate(cams):
+            did = cam.device_id
+            sz = self._image_size.get(did)
+            ok_size = sz is None or cam.matches_image_size(*sz)
+            size_ok.append(ok_size)
+            if not ok_size:
+                modes.append("needs_calibration")
+                continue
+            out, info = self.buffers.sample(did, T, out=kp[ci])
+            modes.append(info.mode)
+            if out is not None:
+                active[ci] = True
+
+        if int(active.sum()) < 2 and self._last_result is None:
+            return None
+
+        tri = tri_obj(kp, active)
+        x, valid, held = self.filter(T, tri.points, tri.valid)
+        fresh = valid & ~held
+        self._last_conf = np.where(fresh, tri.conf, np.where(valid, self._last_conf, 0.0))
+        joint_conf = self._last_conf.copy()
+
+        self.proportions.update(T, x, valid)
+        props = self.proportions.proportions
+        floor_z = self.calibration.floor_z if self.calibration is not None else 0.0
+        sol = self.solver.solve(T, x, valid, props, floor_z)
+
+        # face curves from the per-camera 2D face points (after swap repair)
+        curves: dict[str, float] = {}
+        if self._face_idx is not None:
+            views = []
+            for ci, cam in enumerate(cams):
+                if active[ci]:
+                    views.append(FaceView(cam.device_id, tri.kpts_px[ci, self._face_idx], cam.center_w))
+            head_pos = x[self._nose] if self._nose is not None and valid[self._nose] else None
+            head_rot = sol.global_mat[BONE_INDEX["head"]] if sol.observed[BONE_INDEX["head"]] else None
+            curves.update(self.face.update(T, views, head_rot, head_pos))
+        else:
+            curves.update({n: 0.0 for n in FACE_CURVE_NAMES})
+        curves["kf_contact_l"] = 1.0 if sol.contacts[0] else 0.0
+        curves["kf_contact_r"] = 1.0 if sol.contacts[1] else 0.0
+        curves["kf_confidence"] = float(np.mean(joint_conf[self._body17])) if self._body17.size else 0.0
+
+        per_camera: dict[str, dict] = {}
+        bstats = self.buffers.stats(now_ns)
+        for ci, cam in enumerate(cams):
+            did = cam.device_id
+            err = tri.camera_err_px[ci]
+            d = {
+                "calibrated": True,
+                "image_size_ok": size_ok[ci],
+                "used": bool(active[ci] and tri.used[ci].any()),
+                "sample": modes[ci],
+                "views": int(tri.used[ci].sum()),
+                "reproj_px": None if not np.isfinite(err) else float(err),
+                "swapped": bool(tri.swapped[ci]),
+            }
+            d.update(bstats.get(did, {}))
+            per_camera[did] = d
+        for did, st in bstats.items():
+            if did not in per_camera:
+                d = {"calibrated": False, "image_size_ok": False, "used": False, "sample": "uncalibrated",
+                     "views": 0, "reproj_px": None, "swapped": False}
+                d.update(st)
+                per_camera[did] = d
+
+        dt_ms = (time.perf_counter() - t_start) * 1e3
+        self._steps += 1
+        self._step_ms = dt_ms
+        self._step_ms_max = max(self._step_ms_max, dt_ms)
+        res = PoseResult(
+            timestamp_ns=T,
+            joints_w=x,
+            joint_conf=joint_conf,
+            views_used=np.where(fresh, tri.views, 0).astype(np.int32),
+            bone_local_rot=sol.local_rot,
+            bone_local_pos=sol.local_pos,
+            bone_global_rot=sol.global_rot,
+            bone_global_pos=sol.global_pos,
+            curves=curves,
+            contacts=sol.contacts,
+            per_camera=per_camera,
+            layout_id=self.layout.id,
+            delay_ns=delay,
+            valid=valid,
+            bone_observed=sol.observed,
+            root_scale=sol.root_scale,
+            compute_ms=dt_ms,
+        )
+        self._last_result = res
+        return res
+
+    # ------------------------------------------------------------------ stats
+    def stats(self) -> dict:
+        tri = self.triangulator
+        return {
+            "layout_id": self.layout.id,
+            "calibrated": tri is not None,
+            "cameras": [] if self.calibration is None else self.calibration.device_ids,
+            "delay_ms": self.delay_ns / 1e6,
+            "delay_target_ms": self.buffers.delay.target_ns / 1e6,
+            "steps": self._steps,
+            "step_ms": self._step_ms,
+            "step_ms_max": self._step_ms_max,
+            "frames_total": self._frames_total,
+            "frames_wrong_layout": self._frames_wrong_layout,
+            "swapped": {} if tri is None else {d: bool(s) for d, s in zip(tri.device_ids, tri.swapped)},
+            "proportions": self.proportions.stats(),
+            "face_neutral": self.face.neutral,
+            "bones": NUM_BONES,
+        }

@@ -1,0 +1,169 @@
+"""Hub configuration: defaults, hub.toml parsing, the example file, data dir resolution."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from kifive_hub.config import (
+    ConfigError,
+    DashboardSettings,
+    HubConfig,
+    config_from_dict,
+    config_to_dict,
+    hub_identity,
+    load_config,
+    resolve_data_dir,
+)
+
+EXAMPLE = Path(__file__).resolve().parent.parent / "hub.example.toml"
+
+
+def test_example_file_documents_exactly_the_defaults(tmp_path: Path) -> None:
+    warnings: list[str] = []
+    cfg = load_config(EXAMPLE, data_dir=tmp_path, warnings=warnings)
+    assert warnings == []
+    default = HubConfig(data_dir=tmp_path)
+    default.config_path = cfg.config_path
+    assert cfg == default
+    # and every section / key of the dataclasses appears in the example
+    text = EXAMPLE.read_text()
+
+    def walk(d: dict, path: str) -> None:
+        for key, v in d.items():
+            if isinstance(v, dict) and key != "overrides":
+                walk(v, f"{path}.{key}")
+            elif key != "overrides":
+                assert f"\n{key} =" in text, f"{path}.{key} missing from hub.example.toml"
+
+    walk({k: v for k, v in config_to_dict(default).items() if k not in ("data_dir", "config_path")}, "")
+
+
+def test_defaults_match_spec() -> None:
+    c = HubConfig()
+    assert (c.network.udp_port, c.network.http_port, c.network.beacon_port) == (39500, 39580, 39501)
+    assert (c.outputs.livelink.port, c.outputs.vmc.port) == (39600, 39539)
+    assert c.outputs.livelink.subject == "KiFive" and c.outputs.livelink.face_subject == "KiFive_Face"
+    assert not c.outputs.vmc.enabled
+    assert (c.network.sync_fast_hz, c.network.sync_fast_s, c.network.sync_slow_hz, c.network.phone_timeout_s) == (10, 10, 2, 3)
+    assert c.phones.calib_interval_ms == 250 and c.phones.preview_interval_ms == 500 and c.phones.model_id == "rtmw-m-256"
+    b = c.calibration.board
+    assert (b.cols, b.rows, b.square_m, b.marker_m, b.dictionary) == (7, 5, 0.110, 0.082, "DICT_4X4_50")
+    assert c.engine.output_fps == 60.0
+
+
+def test_toml_values_types_and_unknown_keys(tmp_path: Path) -> None:
+    (tmp_path / "hub.toml").write_text("""
+[hub]
+name = "studio"
+layout_id = 2
+[network]
+udp_port = 40000
+beacon_targets = ["192.168.50.255"]
+[phones]
+mode = "track"
+fps = 30
+[phones.overrides."9F3C2A1B7D4E5F60"]
+name = "Phone A"
+model_id = "rtmw-l-256"
+[engine]
+output_fps = 50          # int-valued floats and ints are both accepted
+delay_max_ms = 120
+max_reproj_px = 20
+typo_key = 1
+[outputs.livelink]
+host = "10.0.0.5"
+[calibration.board]
+square_m = 0.0805
+marker_m = 0.06
+rows = 7
+[nonsense]
+x = 1
+""")
+    warnings: list[str] = []
+    cfg = load_config(data_dir=tmp_path, warnings=warnings)
+    assert cfg.config_path == tmp_path / "hub.toml"
+    assert cfg.hub.name == "studio" and cfg.hub.layout_id == 2
+    assert cfg.network.udp_port == 40000 and cfg.network.beacon_targets == ["192.168.50.255"]
+    assert cfg.phones.mode == "track" and cfg.phones.fps == 30
+    assert cfg.phones.overrides == {"9f3c2a1b7d4e5f60": {"name": "Phone A", "model_id": "rtmw-l-256"}}
+    assert cfg.engine.output_fps == 50.0 and isinstance(cfg.engine.output_fps, float)
+    assert cfg.engine.max_reproj_px == 20.0
+    assert cfg.outputs.livelink.host == "10.0.0.5" and cfg.outputs.livelink.port == 39600
+    assert cfg.calibration.board.square_m == 0.0805 and cfg.calibration.board.rows == 7
+    assert any("typo_key" in w for w in warnings) and any("nonsense" in w for w in warnings)
+    assert cfg.calibration_path == tmp_path / "calibration.json"
+    assert cfg.recordings_dir == tmp_path / "recordings"
+
+
+@pytest.mark.parametrize("doc, match", [
+    ({"network": {"udp_port": "39500"}}, "integer"),
+    ({"network": {"beacon": 1}}, "true/false"),
+    ({"phones": {"mode": "dance"}}, "phones.mode"),
+    ({"hub": {"layout_id": 9}}, "layout_id"),
+    ({"engine": {"output_fps": 0}}, "output_fps"),
+    ({"calibration": {"board": {"rows": 6}}}, "odd"),
+    ({"phones": {"overrides": {"not-hex": {}}}}, "hex device id"),
+    ({"network": []}, "table"),
+    ({"outputs": {"livelink": {"port": 70000}}}, "out of range"),
+])
+def test_invalid_values_raise(doc: dict, match: str) -> None:
+    with pytest.raises(ConfigError, match=match):
+        config_from_dict(doc)
+
+
+def test_max_reproj_auto_and_bad_toml(tmp_path: Path) -> None:
+    cfg = config_from_dict({"engine": {"max_reproj_px": "auto"}})
+    assert cfg.engine.max_reproj_px is None
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[hub\nname=")
+    with pytest.raises(ConfigError):
+        load_config(bad)
+    with pytest.raises(ConfigError, match="not found"):
+        load_config(tmp_path / "missing.toml")
+
+
+def test_data_dir_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("KIFIVE_DATA_DIR", raising=False)
+    monkeypatch.delenv("KIFIVE_CONFIG", raising=False)
+    assert resolve_data_dir() == Path("~/.kifive").expanduser()
+    assert resolve_data_dir(config_value=tmp_path / "c") == tmp_path / "c"
+    monkeypatch.setenv("KIFIVE_DATA_DIR", str(tmp_path / "env"))
+    assert resolve_data_dir(config_value=tmp_path / "c") == tmp_path / "env"
+    assert resolve_data_dir(tmp_path / "cli", tmp_path / "c") == tmp_path / "cli"
+    # data_dir inside an explicit config file is honoured (below --data-dir and the env var)
+    monkeypatch.delenv("KIFIVE_DATA_DIR")
+    f = tmp_path / "x.toml"
+    f.write_text(f'data_dir = "{tmp_path / "fromfile"}"\n[hub]\nname = "n"\n')
+    assert load_config(f).data_dir == tmp_path / "fromfile"
+    assert load_config(f, data_dir=tmp_path / "cli").data_dir == tmp_path / "cli"
+    monkeypatch.setenv("KIFIVE_CONFIG", str(f))
+    assert load_config().hub.name == "n"
+
+
+def test_dashboard_settings_roundtrip_and_overlay(tmp_path: Path) -> None:
+    p = tmp_path / "dashboard.json"
+    s = DashboardSettings(livelink={"host": "10.1.1.1", "port": 41000, "bogus": 1}, delay_ms=55.0, filter_strength=2.0,
+                          phone_names={"00000000000000aa": "Left"})
+    s.save(p)
+    s2 = DashboardSettings.load(p)
+    assert s2 == s
+    cfg = HubConfig(data_dir=tmp_path)
+    s2.apply_to(cfg)
+    assert cfg.outputs.livelink.host == "10.1.1.1" and cfg.outputs.livelink.port == 41000
+    p.write_text("{not json")
+    assert DashboardSettings.load(p) == DashboardSettings()
+    assert DashboardSettings.load(tmp_path / "none.json") == DashboardSettings()
+
+
+def test_hub_identity_is_persistent(tmp_path: Path) -> None:
+    cfg = HubConfig(data_dir=tmp_path)
+    hid, name = hub_identity(cfg)
+    assert len(hid) == 8 and int(hid, 16) >= 0 and name
+    assert hub_identity(cfg)[0] == hid
+    assert (tmp_path / "hub_id").read_text().strip() == hid
+    cfg.hub.id, cfg.hub.name = "C0FFEE12", "studio-pc"
+    assert hub_identity(cfg) == ("c0ffee12", "studio-pc")
+    json.dumps(config_to_dict(cfg))

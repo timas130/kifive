@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kifive-hub"
+version = "0.1.0"
+description = "kifive hub: multi-phone markerless motion capture fusion, streaming to Unreal Engine Live Link and VMC/OSC"
+readme = { text = "Python hub of kifive. See docs/SPEC.md in the repository.", content-type = "text/plain" }
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+    "numpy>=2",
+    "scipy",
+    # OpenCV 4.10-4.13 place ChArUco corners ~0.5 px off (SPEC section 9): require >= 4.14.
+    "opencv-python-headless>=4.14",
+    "aiohttp>=3.9",
+]
+
+[project.optional-dependencies]
+models = ["onnx", "onnxruntime"]
+dev = ["pytest", "pytest-asyncio", "python-osc"]
+
+[project.scripts]
+kifive-hub = "kifive_hub.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["kifive_hub*"]
+
+[tool.setuptools.package-data]
+kifive_hub = ["web/*", "web/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

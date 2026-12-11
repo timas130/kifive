@@ -1,0 +1,147 @@
+# kifive hub configuration (hub.toml). Every key is optional; the values below are the defaults.
+#
+# Put this file at <data_dir>/hub.toml (default data dir: ~/.kifive, or --data-dir / $KIFIVE_DATA_DIR),
+# or pass it explicitly with `kifive-hub --config FILE run` (or $KIFIVE_CONFIG).
+# Only an explicitly given file may set the data dir:
+# data_dir = "~/.kifive"
+#
+# Settings changed in the dashboard (Live Link / VMC targets, delay, filter strength, proportions
+# mode, phone names) are stored in <data_dir>/dashboard.json and override this file; delete that
+# file to go back to these values.
+
+[hub]
+name = ""                 # hub name shown on the phones; "" = this computer's host name
+id = ""                   # 8 hex chars; "" = generated once and stored in <data_dir>/hub_id
+layout_id = 1             # keypoints fused by the engine: 1 = COCO-WholeBody-133 (RTMW), 2 = Halpe-26
+log_level = "info"        # debug | info | warning | error
+
+[network]
+bind = "0.0.0.0"          # address of the UDP and HTTP servers
+udp_port = 39500          # phone <-> hub UDP (HELLO/STATUS/CONFIG/COMMAND/FRAME/SYNC)
+http_port = 39580         # dashboard, JPEG uploads, model downloads, API
+advertise_host = ""       # host the phones should use for HTTP (CONFIG http_base); "" = automatic
+beacon = true             # broadcast a discovery beacon every beacon_interval_s
+beacon_port = 39501
+beacon_interval_s = 1.0
+beacon_targets = []       # extra beacon destinations, e.g. ["192.168.50.255"] for an unusual subnet
+phone_timeout_s = 3.0     # a phone is shown offline after this long without packets
+sync_fast_hz = 10.0       # clock-sync ping rate for the first sync_fast_s seconds after HELLO
+sync_fast_s = 10.0
+sync_slow_hz = 2.0        # ping rate afterwards
+config_resend_s = 2.0     # re-send CONFIG while a phone has not switched to the desired mode
+
+[phones]                  # CONFIG sent to every phone (SPEC 4.4)
+mode = "idle"             # mode at hub start: idle | preview | track | calibrate
+width = 1280
+height = 720
+fps = 60
+model_id = "rtmw-m-256"   # see `kifive-hub models list`
+calib_interval_ms = 250   # JPEG upload period in calibrate mode (full resolution)
+preview_interval_ms = 500 # preview JPEG period in preview mode (and in track mode when > 0)
+preview_max_width = 640
+jpeg_quality = 90
+
+# Per-phone overrides (any [phones] key except mode, plus a display name):
+# [phones.overrides."9f3c2a1b7d4e5f60"]
+# name = "Phone A (left)"
+# model_id = "rtmw-l-256"
+
+[engine]                  # fusion tunables (SPEC 7); see kifive_hub/engine.py EngineConfig
+output_fps = 60.0         # fusion tick + Live Link / VMC rate
+# 7.2 buffers and adaptive delay
+buffer_horizon_s = 1.5
+delay_min_ms = 15.0
+delay_max_ms = 150.0
+delay_margin_ms = 5.0
+delay_initial_ms = 40.0
+delay_percentile = 90.0
+delay_rise_tau_s = 0.25
+delay_fall_tau_s = 3.0
+interp_max_gap_frames = 2.5
+hold_max_frames = 1.0
+hold_conf_factor = 0.7
+# 7.3 triangulation
+min_conf = 0.3
+max_reproj_px = "auto"    # "auto" = max(max_reproj_min_px, max_reproj_diag_frac x image diagonal)
+max_reproj_min_px = 12.0
+max_reproj_diag_frac = 0.02
+two_view_reject_factor = 3.0
+swap_repair = true
+swap_min_ratio = 0.4
+swap_min_px = 8.0
+swap_hysteresis = 3
+# 7.4 One Euro filters (min_cutoff in Hz, beta per mm/s)
+filter_body_min_cutoff = 1.2
+filter_body_beta = 0.05
+filter_hands_min_cutoff = 2.0
+filter_hands_beta = 0.02
+filter_face_min_cutoff = 1.5
+filter_face_beta = 0.01
+filter_d_cutoff = 1.0
+filter_speed_scale = 1000.0
+hold_missing_ms = 150.0
+# 7.5 body proportions
+proportions_mode = "standard"   # standard (UE5 Mannequin proportions) | actor
+proportions_frames = 300
+proportions_capture_s = 3.0
+# 7.6 rotation solve and foot contact
+ill_conditioned = 0.15
+decay_s = 0.5
+clavicle_limit_deg = 25.0
+foot_ik = true
+contact_height = 0.12
+contact_speed = 0.25
+contact_release_margin = 0.03
+contact_release_speed = 0.5
+contact_blend_s = 0.15
+max_pelvis_drop = 0.15
+# 7.7 face curves
+face_enabled = true
+face_mirror = false
+face_min_conf = 0.3
+face_filter_min_cutoff = 2.0
+face_filter_beta = 1.0
+face_neutral_capture_s = 1.0
+face_deadzone = 0.08
+
+[outputs.livelink]        # KFLL to the KiFiveLiveLink Unreal plugin (SPEC 10)
+enabled = true
+host = "127.0.0.1"        # the PC running Unreal
+port = 39600
+subject = "KiFive"
+face_subject = "KiFive_Face"   # "" = no face-only subject
+
+[outputs.vmc]             # VMC protocol (OSC) for VRM tools (SPEC 11)
+enabled = false
+host = "127.0.0.1"
+port = 39539
+vrm0 = true               # VRM0 blend presets (A I U E O Blink Blink_L Blink_R)
+perfect_sync = false      # also send the ARKit curve names
+send_upper_chest = true
+
+[calibration]
+file = "calibration.json" # relative to the data dir
+record_frames = false     # keep every calibration upload under <data_dir>/calib_frames/<time>/ (re-run with `kifive-hub calibrate`)
+target_views = 25         # intrinsics views per phone
+min_views = 8
+group_tolerance_ms = 15.0 # capture-time tolerance for synchronised board views
+floor_origin = "board_origin"   # world origin when the board lies on the floor: board_origin | board_center
+board_thickness_m = 0.0
+camera0_height_m = 1.5    # provisional world (camera 0 level at this height) before the floor step
+feet_capture_s = 10.0     # "floor from feet": seconds of walking recorded
+refine_capture_s = 30.0   # keypoint refinement: seconds of tracking recorded
+
+[calibration.board]       # the printed ChArUco board (`kifive-hub board`); put the measured sizes here
+cols = 7
+rows = 5
+square_m = 0.11
+marker_m = 0.082
+dictionary = "DICT_4X4_50"
+
+[web]
+status_hz = 4.0           # dashboard status push rate
+pose_hz = 30.0            # dashboard 3D pose push rate
+upload_max_mb = 16.0      # largest accepted JPEG upload
+
+[recording]
+dir = "recordings"        # .kfrec files (relative to the data dir unless absolute)

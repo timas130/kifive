@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A stick figure (head, torso, arms, legs) inside the adaptive-icon safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#7FD1AE"
+        android:pathData="M54,30m-6,0a6,6 0,1 1,12 0a6,6 0,1 1,-12 0" />
+    <path
+        android:strokeColor="#7FD1AE"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000"
+        android:pathData="M54,38L54,60M38,44L54,42L70,44M54,60L44,78M54,60L64,78" />
+    <path
+        android:fillColor="#FFB870"
+        android:pathData="M38,44m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0M70,44m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0M44,78m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0M64,78m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0" />
+</vector>

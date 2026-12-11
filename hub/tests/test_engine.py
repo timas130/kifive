@@ -1,0 +1,267 @@
+"""FusionEngine end to end without network: synthetic actor, phones with clock offsets / drift,
+different frame phases, rolling shutter, packet quantisation, network latency that changes."""
+
+from __future__ import annotations
+
+import math
+import time
+
+import numpy as np
+
+from kifive_hub import layouts as Lay
+from kifive_hub import protocol as P
+from kifive_hub import quat as Q
+from kifive_hub import skeleton as S
+from kifive_hub.clocksync import ClockModel
+from kifive_hub.engine import EngineConfig, FusionEngine
+from kifive_hub.outputs.livelink import LiveLinkOutput, decode as ll_decode
+
+import synth_helpers as H
+
+B = S.BONE_INDEX
+FRAME_NS = 16_666_667
+
+
+class SimPhone:
+    def __init__(self, cam, idx: int, rng: np.random.Generator, fps: float = 60.0) -> None:
+        self.cam = cam
+        self.rng = rng
+        self.offset = int(rng.uniform(-3e12, 3e12))
+        self.drift = (idx - 1) * 30e-6                   # -30, 0, +30, +60 ppm
+        self.phase = int(rng.uniform(0, 1e9 / fps))      # frame phase (hub ns)
+        self.period = int(1e9 / fps)
+        self.exposure = 4_000_000
+        self.skew = 16_000_000
+        self.seq = 0
+        self.clock = ClockModel()
+
+    def phone_time(self, t_hub: float) -> int:
+        return int(round(t_hub * (1.0 + self.drift) + self.offset))
+
+    def ping(self, t_send: int) -> None:
+        d1 = 1e6 + self.rng.exponential(0.3e6)
+        d2 = 1e6 + self.rng.exponential(1.5e6)
+        t_pr = self.phone_time(t_send + d1)
+        t_ps = self.phone_time(t_send + d1 + 2e5)
+        self.clock.add_pong(t_send, t_pr, t_ps, int(t_send + d1 + 2e5 + d2))
+
+    def frame(self, actor: H.Actor, t_start_hub: int, noise_px: float = 1.0) -> tuple[bytes, int]:
+        """Encoded FRAME for an exposure starting at hub time ``t_start_hub`` and its hub end time."""
+        cam = self.cam
+        t_eff = t_start_hub + self.exposure / 2 + self.skew / 2
+        X = actor.keypoints(t_eff / 1e9)
+        uv = cam.project(X)
+        # rolling shutter: row y is exposed at start + exposure/2 + skew * y / h
+        t_row = t_start_hub + self.exposure / 2 + self.skew * np.clip(np.nan_to_num(uv[:, 1]), 0, 719) / 720.0
+        t_row = np.round(t_row / 2e6) * 2e6                 # 2 ms row bands
+        X2 = np.empty_like(X)
+        for tr in np.unique(t_row):
+            m = t_row == tr
+            X2[m] = actor.keypoints(tr / 1e9)[m]
+        uv = cam.project(X2) + self.rng.normal(0, noise_px, uv.shape)
+        conf = np.where(np.isfinite(uv).all(axis=1), 0.9, 0.0)
+        kp = np.column_stack((np.nan_to_num(uv), conf))
+        pkt = P.FramePacket(device_id=cam.device_id, frame_seq=self.seq, capture_ts_ns=self.phone_time(t_start_hub),
+                            exposure_ns=self.exposure, rolling_skew_ns=self.skew, image_w=1280, image_h=720,
+                            layout_id=actor.layout.id, infer_time_ms=9.4, person_score=0.95, bbox=(0, 0, 100, 100),
+                            flags=P.FLAG_PERSON | P.FLAG_TS_REALTIME, kpts=kp)
+        self.seq += 1
+        return P.encode_frame(pkt), int(t_start_hub + self.exposure + self.skew)
+
+
+def run_sim(layout=Lay.COCO_WHOLEBODY, n_cams=3, duration_s=8.0, latency=lambda t: 0.02, seed=0,
+            cfg: EngineConfig | None = None, actor_speed=1.0, on_result=None):
+    rng = np.random.default_rng(seed)
+    cams = H.make_cameras(n_cams, seed=seed)
+    calib = H.make_calibration(cams)
+    engine = FusionEngine(cfg or EngineConfig(), calib, layout_id=layout.id)
+    actor = H.Actor(layout, seed=seed + 1, speed=actor_speed)
+    phones = [SimPhone(c, i, rng) for i, c in enumerate(cams)]
+    t0 = 1_000_000_000_000
+    # 10 s of clock sync at 10 Hz before tracking starts (SPEC 4.5)
+    for k in range(100):
+        for ph in phones:
+            ph.ping(t0 - 10_000_000_000 + k * 100_000_000)
+    pending = []                                          # (arrival, phone, bytes)
+    next_frame = [t0 + ph.phase for ph in phones]
+    results = []
+    step_ms = []
+    now = t0
+    end = t0 + int(duration_s * 1e9)
+    next_ping = t0
+    while now < end:
+        now += FRAME_NS
+        if now >= next_ping:
+            for ph in phones:
+                ph.ping(next_ping)
+            next_ping += 500_000_000
+        for i, ph in enumerate(phones):
+            while next_frame[i] <= now:
+                data, t_end = ph.frame(actor, next_frame[i])
+                lat = latency((t_end - t0) / 1e9) * 1e9 * (1.0 + 0.25 * rng.uniform(-1, 1))
+                pending.append((t_end + int(lat), ph, data))
+                next_frame[i] += ph.period
+        ready = [p for p in pending if p[0] <= now]
+        pending = [p for p in pending if p[0] > now]
+        for arrival, ph, data in sorted(ready, key=lambda p: p[0]):
+            pkt = P.decode(data, strict_layout=True)
+            engine.on_frame(pkt, ph.clock.phone_to_hub(pkt.effective_ts_ns), arrival)
+        w0 = time.perf_counter()
+        res = engine.step(now)
+        step_ms.append((time.perf_counter() - w0) * 1e3)
+        if res is not None:
+            results.append(((now - t0) / 1e9, res))
+            if on_result is not None:
+                on_result(res)
+    return engine, actor, results, np.array(step_ms), t0, phones
+
+
+def _errors(actor, results, t0, layout, after_s=1.5):
+    errs, body, rot = [], [], []
+    for t, res in results:
+        if t < after_s:
+            continue
+        truth = actor.keypoints(res.timestamp_ns / 1e9)
+        v = res.valid
+        e = np.linalg.norm(res.joints_w - truth, axis=1)
+        errs.append(e[v])
+        bi = [i for i in layout.body_indices if v[i]]
+        body.append(e[bi])
+        gr, gp = actor.pose(res.timestamp_ns / 1e9)
+        for b in ("upperarm_l", "lowerarm_r", "thigh_l", "calf_r", "spine_05", "head"):
+            k = B[b]
+            d0 = S.REST_POS_W[[kk for kk, p in enumerate(S.PARENTS) if p == k][0]] - S.REST_POS_W[k] \
+                if b != "head" else np.array([0.0, 0.0, 1.0])
+            d0 = d0 / np.linalg.norm(d0)
+            a = math.degrees(math.acos(np.clip(np.dot(Q.rotate(res.bone_global_rot[k], d0), Q.rotate(gr[k], d0)), -1, 1)))
+            rot.append(a)
+    return np.concatenate(errs), np.concatenate(body), np.array(rot)
+
+
+def test_end_to_end_accuracy_and_adaptive_delay():
+    lat = lambda t: 0.020 if t < 4.0 else 0.060          # noqa: E731  (Wi-Fi gets congested at 4 s)
+    delays = []
+
+    def watch(res):
+        delays.append(res.delay_ns / 1e6)
+
+    engine, actor, results, step_ms, t0, phones = run_sim(duration_s=8.0, latency=lat, on_result=watch)
+    assert len(results) > 400
+    errs, body, rot = _errors(actor, results, t0, Lay.COCO_WHOLEBODY)
+    print(f"\njoint error: mean {errs.mean() * 100:.2f} cm, median {np.median(errs) * 100:.2f} cm, "
+          f"p95 {np.quantile(errs, 0.95) * 100:.2f} cm; body mean {body.mean() * 100:.2f} cm; "
+          f"bone direction error median {np.median(rot):.2f} deg p95 {np.quantile(rot, 0.95):.2f} deg")
+    print(f"step time: median {np.median(step_ms):.3f} ms, p95 {np.quantile(step_ms, 0.95):.3f} ms, max {step_ms.max():.3f} ms")
+    assert errs.mean() < 0.02 and body.mean() < 0.02 and np.quantile(errs, 0.95) < 0.04
+    assert np.median(rot) < 3.0 and np.quantile(rot, 0.95) < 8.0
+    # the delay adapts: ~p90(latency)+5 ms before the congestion, much larger after it
+    times = np.array([t for t, _ in results])
+    d = np.array(delays)
+    before = d[(times > 3.0) & (times < 4.0)]
+    after = d[times > 7.0]
+    print(f"delay before {before.mean():.1f} ms, after {after.mean():.1f} ms")
+    # arrival - capture = 10 ms (half exposure + half readout) + latency (+-25 % jitter), so
+    # p90 + 5 ms ~= 10 + 1.2 * 20 + 5 = 39 ms before and 10 + 1.2 * 60 + 5 = 87 ms after
+    assert 32.0 < before.mean() < 46.0
+    assert 78.0 < after.mean() < 96.0
+    # tracking keeps working after the latency jump
+    late = [r for t, r in results if t > 7.0]
+    assert np.mean([r.valid[:23].mean() for r in late]) > 0.95
+    # every camera contributed, nothing swapped
+    st = engine.stats()
+    assert not any(st["swapped"].values())
+    last = results[-1][1]
+    assert all(pc["used"] for pc in last.per_camera.values())
+    assert set(last.curves) == set(S.CURVE_NAMES)
+    assert 0.5 < last.curves["kf_confidence"] <= 1.0
+    # the clocks were recovered well enough
+    for ph in phones:
+        assert ph.clock.ready and abs(ph.clock.drift_ppm - ph.drift * 1e6) < 15
+    assert np.median(step_ms) < 4.0
+
+
+def test_engine_step_time_budget():
+    """SPEC: one engine step for 3 cameras x 133 keypoints must take < 4 ms on this machine."""
+    engine, actor, results, step_ms, t0, _ = run_sim(duration_s=2.0, seed=3)
+    tail = step_ms[30:]
+    print(f"\nengine step: median {np.median(tail):.3f} ms, mean {tail.mean():.3f} ms, p95 {np.quantile(tail, 0.95):.3f} ms")
+    assert np.median(tail) < 4.0
+    assert np.quantile(tail, 0.95) < 6.0
+
+
+def test_halpe26_end_to_end():
+    engine, actor, results, step_ms, t0, _ = run_sim(layout=Lay.HALPE26, duration_s=3.0, seed=5)
+    errs, body, rot = _errors(actor, results, t0, Lay.HALPE26)
+    assert errs.mean() < 0.02
+    last = results[-1][1]
+    assert last.curves["JawOpen"] == 0.0 and last.joints_w.shape == (26, 3)
+
+
+def test_four_cameras_with_one_swapped_camera():
+    """One phone mislabels left/right for the whole run: swap repair kicks in."""
+    perm = np.array(Lay.COCO_WHOLEBODY.flip_perm)
+    orig = SimPhone.frame
+
+    def swapped_frame(self, actor, t_start_hub, noise_px=1.0):
+        data, t_end = orig(self, actor, t_start_hub, noise_px)
+        if self.cam.device_id.endswith("a2"):
+            pkt = P.decode(data)
+            pkt.kpts = pkt.kpts[perm]
+            data = P.encode_frame(pkt)
+        return data, t_end
+
+    SimPhone.frame = swapped_frame
+    try:
+        engine, actor, results, step_ms, t0, _ = run_sim(n_cams=4, duration_s=3.0, seed=7)
+    finally:
+        SimPhone.frame = orig
+    errs, body, rot = _errors(actor, results, t0, Lay.COCO_WHOLEBODY, after_s=1.0)
+    assert engine.stats()["swapped"]["00000000000000a2"] is True
+    assert sum(engine.stats()["swapped"].values()) == 1
+    assert errs.mean() < 0.02
+
+
+def test_engine_none_until_calibrated_and_actions():
+    layout = Lay.COCO_WHOLEBODY
+    eng = FusionEngine(EngineConfig(), None, layout_id=1)
+    assert eng.step(1_000_000_000) is None
+    cams = H.make_cameras(3)
+    eng.set_calibration(H.make_calibration(cams))
+    assert eng.step(1_000_000_000) is None                 # no frames yet
+    # wrong layout frames are ignored
+    pkt = P.FramePacket(device_id=cams[0].device_id, frame_seq=0, capture_ts_ns=0, exposure_ns=0,
+                        rolling_skew_ns=0, image_w=1280, image_h=720, layout_id=2, infer_time_ms=0,
+                        person_score=1, bbox=(0, 0, 1, 1), flags=1, kpts=np.zeros((26, 3), np.float32))
+    eng.on_frame(pkt, 0, 0)
+    assert eng.stats()["frames_wrong_layout"] == 1
+    # image size mismatch -> camera excluded ("needs calibration")
+    gr, gp = H.pose_from_locals(Q.identity(64))
+    X = H.keypoints(layout, gr, gp)
+    kp = H.project(cams, X)
+    t = 2_000_000_000
+    for k in range(10):
+        for i, c in enumerate(cams):
+            w, h = (1920, 1080) if i == 2 else (1280, 720)
+            eng.on_frame(P.FramePacket(device_id=c.device_id, frame_seq=k, capture_ts_ns=0, exposure_ns=0,
+                                       rolling_skew_ns=0, image_w=w, image_h=h, layout_id=1, infer_time_ms=0,
+                                       person_score=1, bbox=(0, 0, 1, 1), flags=1,
+                                       kpts=kp[i].astype(np.float32)), t + k * FRAME_NS, t + k * FRAME_NS + 10_000_000)
+    res = eng.step(t + 9 * FRAME_NS + 30_000_000)
+    assert res is not None
+    assert res.per_camera[cams[2].device_id]["sample"] == "needs_calibration"
+    assert not res.per_camera[cams[2].device_id]["used"]
+    assert np.nanmax(np.linalg.norm(res.joints_w - X, axis=1)) < 0.01
+    eng.capture_proportions()
+    eng.reset_face_neutral()
+    st = eng.stats()
+    assert st["calibrated"] and st["cameras"] == [c.device_id for c in cams]
+    # outputs consume the result
+    out = LiveLinkOutput("127.0.0.1", 9)
+    try:
+        pk = out.packets(res, now_s=0.0)
+        fr = ll_decode(pk[2])
+        assert len(fr["transforms"]) == 64 and np.isfinite(fr["transforms"]).all()
+    finally:
+        out.close()
+    eng.reset()
+    assert eng.step(t + 20 * FRAME_NS) is None             # no data after reset

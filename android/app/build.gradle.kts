@@ -1,0 +1,94 @@
+// :app — the Android capture app (package app.kifive.capture).
+// AGP 9 built-in Kotlin compiles the Kotlin sources (do NOT apply org.jetbrains.kotlin.android);
+// the Compose compiler plugin comes from org.jetbrains.kotlin.plugin.compose.
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+/** Versions that end up in STATUS and in the QNN context-cache key. */
+val ortVersion = "1.30.0"
+val qnnPluginVersion = "2.9.0"
+val qnnRuntimeVersion = "2.53.0"
+
+android {
+    namespace = "app.kifive.capture"
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
+
+    defaultConfig {
+        applicationId = "app.kifive.capture"
+        minSdk = 31
+        targetSdk = 37
+        versionCode = 1
+        versionName = "0.1.0"
+        ndk {
+            // QNN (Hexagon HTP) and the Snapdragon phones we target are arm64 only.
+            //noinspection ChromeOsAbiSupport
+            abiFilters += "arm64-v8a"
+        }
+        buildConfigField("String", "ORT_VERSION", "\"$ortVersion\"")
+        buildConfigField("String", "QNN_PLUGIN_VERSION", "\"$qnnPluginVersion\"")
+        buildConfigField("String", "QNN_RUNTIME_VERSION", "\"$qnnRuntimeVersion\"")
+    }
+
+    buildTypes {
+        release {
+            // Keep it simple and debuggable on the bench; ORT/QNN use JNI + reflection anyway.
+            isMinifyEnabled = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    packaging {
+        jniLibs {
+            // Extract .so files to nativeLibraryDir: the cDSP loads the HTP skel libraries
+            // (libQnnHtpV**Skel.so) through FastRPC from a real directory, never from the APK.
+            useLegacyPackaging = true
+            // Not used by kifive: the old QNN DSP backend and the QNN GPU backend.
+            excludes += setOf("**/libQnnDsp*.so", "**/libQnnGpu.so")
+        }
+    }
+
+    lint {
+        // Cleartext HTTP to the hub on the LAN is intentional (see network_security_config.xml).
+        disable += setOf("InsecureBaseConfiguration")
+        abortOnError = true
+        checkReleaseBuilds = false
+    }
+}
+
+dependencies {
+    implementation(project(":core"))
+
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.core:core-ktx:1.19.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+
+    // ONNX Runtime + Qualcomm's QNN plugin execution provider (docs/research/ort-qnn-android.md 0/1/2.1):
+    // ORT core + Java API, the plugin EP library (libonnxruntime_providers_qnn.so + Kotlin helpers),
+    // and the QNN runtime (libQnnHtp.so, HTP stub/skel libraries, libQnnSystem.so, libQnnHtpPrepare.so).
+    // 1.30.0 is the ORT version the QNN plugin 2.9.0 was validated with; do not bump alone.
+    //noinspection NewerVersionAvailable,GradleDependency
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:$ortVersion")
+    implementation("com.qualcomm.qti:onnxruntime-android-qnn:$qnnPluginVersion")
+    implementation("com.qualcomm.qti:qnn-runtime:$qnnRuntimeVersion")
+}
