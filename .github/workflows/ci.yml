@@ -32,7 +32,7 @@ jobs:
         with:
           python-version: "3.13"
       - id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: model-zips
           key: model-zips-v1-${{ hashFiles('hub/kifive_hub/models.py', 'hub/tools/fetch_model_zips.py') }}
@@ -44,7 +44,7 @@ jobs:
           python -m pip install numpy 2>&1 | tee fetch.log
           python hub/tools/fetch_model_zips.py model-zips --extract 2>&1 | tee -a fetch.log
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: model-zips
           key: model-zips-v1-${{ hashFiles('hub/kifive_hub/models.py', 'hub/tools/fetch_model_zips.py') }}
@@ -107,7 +107,7 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: hub/pyproject.toml
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v5
         with:
           path: model-zips
           key: model-zips-v1-${{ hashFiles('hub/kifive_hub/models.py', 'hub/tools/fetch_model_zips.py') }}
@@ -132,6 +132,9 @@ jobs:
     timeout-minutes: 60
     defaults:
       run:
+        # A job-level "defaults.run" replaces the workflow-level one: repeat the shell, or piped
+        # commands lose -o pipefail and a failing Gradle build passes through "| tee".
+        shell: bash
         working-directory: android
     steps:
       - uses: actions/checkout@v6
@@ -139,11 +142,14 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0"
+      - name: Android SDK packages
+        # The runner image ships an Android SDK ($ANDROID_HOME); add what the build needs.
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" --install "platforms;android-37.2" "build-tools;37.0.0" "platform-tools" 2>&1 | tee sdk.log | tail -5
       - uses: gradle/actions/setup-gradle@v6
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v5
         with:
           path: model-zips
           key: model-zips-v1-${{ hashFiles('hub/kifive_hub/models.py', 'hub/tools/fetch_model_zips.py') }}
@@ -156,10 +162,10 @@ jobs:
         run: ./gradlew --stacktrace :core:test :app:assembleDebug :app:lintDebug 2>&1 | tee gradle.log
       - name: Report failures
         if: failure()
-        run: python3 ../.github/scripts/ci_annotate.py --junit 'core/build/test-results/test/*.xml' --log gradle.log
+        run: python3 ../.github/scripts/ci_annotate.py --junit 'core/build/test-results/test/*.xml' --log sdk.log gradle.log --lines 80
       - name: Upload test and lint reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android-reports
           path: |
@@ -168,7 +174,7 @@ jobs:
             android/app/build/reports/lint-results-debug.*
           retention-days: 14
       - name: Upload the debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: kifive-capture-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk

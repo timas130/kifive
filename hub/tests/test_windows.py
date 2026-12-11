@@ -204,7 +204,9 @@ async def test_receive_watchdog_recreates_a_dead_endpoint() -> None:
         tx.sendto(status, ("127.0.0.1", port))
         await asyncio.sleep(0.2)
         assert hub.phones[did].online and hub.packets_in == 1
-        hub.transport.pause_reading()                    # the read loop stops for good
+        # the read loop stops for good: nothing reaches the hub any more (pause_reading() would
+        # do, but the ProactorEventLoop's datagram transport does not implement it)
+        hub.transport.set_protocol(asyncio.DatagramProtocol())
         t_end = loop.time() + 3.5
         while loop.time() < t_end and hub.reopens == 0:
             tx.sendto(status, ("127.0.0.1", port))

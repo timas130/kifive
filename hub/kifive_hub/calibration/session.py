@@ -840,8 +840,12 @@ class CalibrationSession:
         if path.exists():
             bdir = path.parent / BACKUP_DIR_NAME
             bdir.mkdir(parents=True, exist_ok=True)
-            stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-            shutil.copy2(path, bdir / f"{path.stem}-{stamp}{path.suffix}")
+            # never overwrite an earlier backup: the wall clock can return the same time twice
+            # (15.6 ms steps on Windows with Python < 3.13); a later save still sorts later
+            t = _dt.datetime.now(_dt.timezone.utc)
+            while (dest := bdir / f"{path.stem}-{t.strftime('%Y%m%dT%H%M%S.%fZ')}{path.suffix}").exists():
+                t += _dt.timedelta(microseconds=1)
+            shutil.copy2(path, dest)
             backups = sorted(bdir.glob(f"{path.stem}-*{path.suffix}"))
             for old in backups[: max(0, len(backups) - self.max_backups)]:
                 try:

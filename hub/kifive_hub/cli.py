@@ -83,11 +83,22 @@ def _load(gargs: argparse.Namespace) -> HubConfig:
     return cfg
 
 
-def _run_async(coro: Any) -> int:
+def _run_async(coro: Any, *, fine_timers: bool = False) -> int:
+    """Run ``coro``; with ``fine_timers`` at 1 ms timer resolution on Windows (as the hub has
+    while it runs): the simulated and virtual phones pace 60 fps FRAMEs and answer clock-sync
+    pings with asyncio timers, which otherwise end only on the 15.6 ms system timer tick there."""
+    fine = False
+    if fine_timers:
+        from .app import set_timer_resolution
+
+        fine = set_timer_resolution(True)
     try:
         return asyncio.run(coro) or 0
     except KeyboardInterrupt:
         return 130
+    finally:
+        if fine:
+            set_timer_resolution(False)
 
 
 # ============================================================================================ run
@@ -294,7 +305,7 @@ def _cmd_sim(gargs: argparse.Namespace, argv: list[str]) -> int:
             await sim.stop()
         return 0
 
-    return _run_async(run())
+    return _run_async(run(), fine_timers=True)
 
 
 # ============================================================================================ virtual phone
@@ -372,7 +383,7 @@ def _cmd_virtual_phone(gargs: argparse.Namespace, argv: list[str]) -> int:
         print(f"virtual phone {vp.name}: {vp.frames_sent} frames sent, {vp.uploads_ok} uploads", flush=True)
         return 0
 
-    return _run_async(run())
+    return _run_async(run(), fine_timers=True)
 
 
 # ============================================================================================ replay

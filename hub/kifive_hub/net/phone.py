@@ -295,12 +295,19 @@ class PhoneClient(asyncio.DatagramProtocol):
             return
         proc_s = (60_000 + random.random() * 200_000) / 1e9
         up_s = self.net.delay_s()
+        due = t_recv + int((proc_s + up_s) * 1e9)            # phone clock: the pong reaches the hub
 
         def fire() -> None:
+            now = self.clock_ns()
+            if now < due:
+                # asyncio timers can run up to a clock tick early (the event loop's clock has
+                # 15.6 ms steps on Windows with Python < 3.13): never deliver before the uplink delay
+                asyncio.get_running_loop().call_later((due - now) / 1e9, fire)
+                return
             # stamp the send when the callback really runs: event-loop lateness then counts as
             # phone-side processing (as on a real phone, which stamps right before send()) instead
             # of biasing the uplink delay
-            t_send = max(t_recv, self.clock_ns() - int(up_s * 1e9))
+            t_send = max(t_recv, now - int(up_s * 1e9))
             self._raw_send(P.encode_pong(P.SyncPong(self.device_id, ping.seq, ping.t_hub_send_ns, t_recv, t_send)))
 
         asyncio.get_running_loop().call_later(proc_s + up_s, fire)

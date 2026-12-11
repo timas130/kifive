@@ -414,8 +414,9 @@ def disable_udp_connreset(sock: socket.socket) -> bool:
 
 def make_udp_socket(host: str, port: int, rcvbuf: int = 4 << 20) -> socket.socket:
     """A non-blocking IPv4 UDP socket bound to ``(host, port)`` for an asyncio datagram endpoint:
-    ``SO_RCVBUF`` raised to ``rcvbuf`` (bursts of FRAMEs from many phones) and, on Windows,
-    connection-reset reports disabled (:func:`disable_udp_connreset`)."""
+    ``SO_RCVBUF`` raised to ``rcvbuf`` or as far as the OS allows (bursts of FRAMEs from many
+    phones; ``0`` keeps the default) and, on Windows, connection-reset reports disabled
+    (:func:`disable_udp_connreset`)."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         size = int(rcvbuf)
