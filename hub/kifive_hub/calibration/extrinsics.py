@@ -400,7 +400,7 @@ def _pairwise(poses: list[list[BoardPose | None]]) -> tuple[dict, np.ndarray]:
     return rel, count
 
 
-def _spanning_tree(rel: dict, count: np.ndarray, ref: int) -> list[np.ndarray]:
+def _spanning_tree(rel: dict, count: np.ndarray, ref: int, labels: Sequence[str] | None = None) -> list[np.ndarray]:
     C = count.shape[0]
     W = np.where(count > 0, 1.0 / np.maximum(count, 1e-9), 0.0)
     mst = minimum_spanning_tree(csr_matrix(W))
@@ -408,7 +408,9 @@ def _spanning_tree(rel: dict, count: np.ndarray, ref: int) -> list[np.ndarray]:
     order, pred = breadth_first_order(mst, ref, directed=False, return_predecessors=True)
     if len(order) < C:
         missing = sorted(set(range(C)) - set(order.tolist()))
-        raise ExtrinsicsError(f"camera graph not connected: cameras {missing} share no board views with the reference")
+        names = missing if labels is None else [labels[c] for c in missing]
+        raise ExtrinsicsError(f"camera graph not connected: cameras {names} share no consistent board views with the "
+                              "reference camera (directly or through other cameras)")
     T = [None] * C
     T[ref] = np.eye(4)
     for c in order[1:]:
@@ -420,31 +422,51 @@ def _spanning_tree(rel: dict, count: np.ndarray, ref: int) -> list[np.ndarray]:
 def _global_average(T_init: list[np.ndarray], rel: dict, count: np.ndarray, ref: int, iters: int = 10,
                     rot_delta_deg: float = 2.0, trans_delta_m: float = 0.05) -> list[np.ndarray]:
     """Refine spanning-tree poses over all edges: IRLS chordal rotation averaging, then robust
-    linear least squares for translations (``t_c = R_cp t_p + t_cp`` per edge, ``t_ref = 0``)."""
+    linear least squares for translations (``t_c = R_cp t_p + t_cp`` per edge, ``t_ref = 0``).
+
+    Both start from the tree poses ``T_init`` and weight each edge by its inlier count times the
+    Cauchy weight ``1 / (1 + (residual / delta)^2)`` of its disagreement with the current estimate,
+    so an edge that contradicts the well-supported edges (e.g. a pair whose only shared groups are
+    mis-grouped frames of different boards) gets almost no weight from the first iteration on.
+    The averaged poses are returned only if their robust cost over all edges (count-weighted
+    Cauchy losses of the rotation and translation residuals) is below that of the tree poses."""
     C = len(T_init)
     edges = [(p, c) for (p, c) in rel if count[p, c] > 0]
     if len(edges) <= 2 * (C - 1):                 # a tree (each edge appears twice): nothing to average
         return T_init
+    w = np.array([count[p, c] for (p, c) in edges], dtype=np.float64)
+
+    def cauchy_w(x: np.ndarray | float) -> np.ndarray | float:
+        return 1.0 / (1.0 + np.square(x))
+
+    def cost(Ts: list[np.ndarray]) -> float:
+        s = 0.0
+        for e, (p, c) in enumerate(edges):
+            T_pred = rel[(p, c)] @ Ts[p]
+            a = rot_angle_deg(Ts[c][:3, :3], T_pred[:3, :3]) / rot_delta_deg
+            d = float(np.linalg.norm(Ts[c][:3, 3] - T_pred[:3, 3])) / trans_delta_m
+            s += w[e] * (math.log1p(a * a) + math.log1p(d * d))
+        return s
+
     R = [T[:3, :3].copy() for T in T_init]
     for _ in range(iters):
         for c in range(C):
             if c == ref:
                 continue
             M = np.zeros((3, 3))
-            for (p, cc) in edges:
+            for e, (p, cc) in enumerate(edges):
                 if cc != c:
                     continue
                 Rc_p = rel[(p, c)][:3, :3] @ R[p]
-                ang = rot_angle_deg(R[c], Rc_p)
-                M += count[p, c] / max(1.0, ang / rot_delta_deg) * Rc_p
+                M += w[e] * cauchy_w(rot_angle_deg(R[c], Rc_p) / rot_delta_deg) * Rc_p
             if np.any(M):
                 R[c] = project_to_so3(M)
-    # Translations: unknowns t_c for c != ref.
+    # Translations: unknowns t_c for c != ref; the first robust weights come from the tree poses.
     idx = {c: k for k, c in enumerate([c for c in range(C) if c != ref])}
-    w = np.array([count[p, c] for (p, c) in edges], dtype=np.float64)
-    robust = np.ones(len(edges))
-    t = np.zeros((C, 3))
-    for _ in range(4):
+    t = np.array([np.asarray(T, np.float64)[:3, 3] for T in T_init])
+    for _ in range(5):
+        res = np.array([np.linalg.norm(t[c] - rel[(p, c)][:3, :3] @ t[p] - rel[(p, c)][:3, 3]) for (p, c) in edges])
+        robust = cauchy_w(res / trans_delta_m)
         A = np.zeros((3 * len(edges), 3 * len(idx)))
         b = np.zeros(3 * len(edges))
         for e, (p, c) in enumerate(edges):
@@ -457,14 +479,152 @@ def _global_average(T_init: list[np.ndarray], rel: dict, count: np.ndarray, ref:
                 A[rows, 3 * idx[p]:3 * idx[p] + 3] -= s * R_cp
             b[rows] = s * rel[(p, c)][:3, 3]
         sol, *_ = np.linalg.lstsq(A, b, rcond=None)
+        t = np.zeros((C, 3))
         for c, k in idx.items():
             t[c] = sol[3 * k:3 * k + 3]
-        res = np.array([np.linalg.norm(t[c] - rel[(p, c)][:3, :3] @ t[p] - rel[(p, c)][:3, 3]) for (p, c) in edges])
-        robust = 1.0 / np.maximum(1.0, res / trans_delta_m)
-    out = []
-    for c in range(C):
-        out.append(np.eye(4) if c == ref else make_T(R[c], t[c]))
+    out = [np.eye(4) if c == ref else make_T(R[c], t[c]) for c in range(C)]
+    return out if cost(out) <= cost(T_init) else T_init
+
+
+# =============================================================================== view consistency
+def _ref_board_candidates(p: BoardPose, T_ref_cam: np.ndarray) -> list[np.ndarray]:
+    """Board pose(s) ``T_ref_board`` of one view: the PnP solution and, for an ambiguous view, the
+    other IPPE solution."""
+    out = [T_ref_cam @ p.T]
+    if p.ambiguous and p.alt_T is not None:
+        out.append(T_ref_cam @ p.alt_T)
     return out
+
+
+def _agreement(views: Sequence[tuple[BoardPose, np.ndarray]], rot_tol_deg: float, trans_tol_m: float,
+               trans_tol_rel: float) -> np.ndarray:
+    """``(n, n)`` bool: which views ``[(pose, T_ref_cam), ...]`` of one group put the board at the
+    same pose in the reference frame (any IPPE solution; see :data:`CONSISTENCY_ROT_DEG`)."""
+    n = len(views)
+    cand = [_ref_board_candidates(p, Tr) for p, Tr in views]
+    dist = [float(np.linalg.norm(p.T[:3, 3])) for p, _ in views]
+    A = np.eye(n, dtype=bool)
+    for i in range(n):
+        for j in range(i + 1, n):
+            tol = trans_tol_m + trans_tol_rel * max(dist[i], dist[j])
+            A[i, j] = A[j, i] = any(rot_angle_deg(a[:3, :3], b[:3, :3]) < rot_tol_deg
+                                    and float(np.linalg.norm(a[:3, 3] - b[:3, 3])) < tol
+                                    for a in cand[i] for b in cand[j])
+    return A
+
+
+def _consensus(A: np.ndarray) -> list[int]:
+    """The largest set of mutually agreeing views (greedy cliques of the agreement matrix ``A``
+    from every seed). ``[]`` when no two views agree, or when another set of that size shares no
+    view with it (two consistent stories: it is unknown which one shows the board)."""
+    n = A.shape[0]
+    deg = A.sum(axis=1)
+    cliques: list[list[int]] = []
+    for s in sorted(range(n), key=lambda i: -deg[i]):
+        members = [s]
+        for j in sorted(np.flatnonzero(A[s]).tolist(), key=lambda j: -deg[j]):
+            if j != s and all(A[j, m] for m in members):
+                members.append(j)
+        cliques.append(sorted(members))
+    best = max(cliques, key=len)
+    if len(best) < 2 or any(len(q) == len(best) and not set(q) & set(best) for q in cliques):
+        return []
+    return best
+
+
+def _consistent_views(poses: list[list[BoardPose | None]], T_c_ref: Sequence[np.ndarray],
+                      tol: tuple[float, float, float]) -> np.ndarray:
+    """``(C, F)`` bool: the views that belong to their group's consensus (:func:`_consensus`)
+    given the camera poses ``T_c_ref``. Views of groups seen by one camera are ``False``."""
+    C, F = len(poses), len(poses[0]) if poses else 0
+    keep = np.zeros((C, F), dtype=bool)
+    T_rc = [inv_T(T) for T in T_c_ref]
+    for f in range(F):
+        cams = [c for c in range(C) if poses[c][f] is not None]
+        if len(cams) < 2:
+            continue
+        for i in _consensus(_agreement([(poses[c][f], T_rc[c]) for c in cams], *tol)):
+            keep[cams[i], f] = True
+    return keep
+
+
+def _resect(c: int, poses: list[list[BoardPose | None]], T_c_ref: Sequence[np.ndarray],
+            tol: tuple[float, float, float]) -> np.ndarray | None:
+    """Pose ``T_c_ref`` of camera ``c`` from its board views and the board poses the *other*
+    cameras (poses fixed) see in the same groups: robust mean of ``T_c_board * inv(T_ref_board)``
+    over the groups (unambiguous views of ``c`` first; the board pose of a group from the
+    consensus of the other cameras' views). ``None`` without such groups."""
+    C, F = len(poses), len(poses[0]) if poses else 0
+    T_rc = [inv_T(T) for T in T_c_ref]
+    firm, loose = [], []
+    for f in range(F):
+        p = poses[c][f]
+        if p is None:
+            continue
+        views = [(poses[o][f], T_rc[o]) for o in range(C) if o != c and poses[o][f] is not None]
+        if not views:
+            continue
+        if len(views) > 1:
+            sel = _consensus(_agreement(views, *tol))
+            if not sel:
+                continue
+            views = [views[i] for i in sel]
+        T_rb = _init_board_pose(views)
+        if p.ambiguous:
+            loose += [T @ inv_T(T_rb) for T in (p.T, p.alt_T) if T is not None]
+        else:
+            firm.append(p.T @ inv_T(T_rb))
+    cands = firm if len(firm) >= 2 or not loose else firm + loose
+    if not cands:
+        return None
+    return robust_mean_T(cands)[0]
+
+
+def _initial_poses(poses: list[list[BoardPose | None]], ref: int, tol: tuple[float, float, float],
+                   labels: Sequence[str], max_rounds: int = 4
+                   ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, list[int]]:
+    """Initial camera poses from the consistent views: pairwise poses -> spanning tree -> averaging
+    -> view consistency (with resection of cameras that agree with fewer than half of their
+    groups), repeated without the inconsistent views until the kept set is stable.
+
+    Returns ``(T_c_ref, pair_counts, keep (C, F), resected cameras)``. Raises
+    :class:`ExtrinsicsError` naming a camera none of whose views agrees with another camera."""
+    C, F = len(poses), len(poses[0]) if poses else 0
+    has = np.array([[poses[c][f] is not None for f in range(F)] for c in range(C)], dtype=bool).reshape(C, F)
+    multi = has & (has.sum(axis=0) >= 2)[None, :]          # views in groups with another camera
+    active, keep_prev, resected = poses, None, []
+    for _ in range(max_rounds):
+        rel, count = _pairwise(active)
+        T = _global_average(_spanning_tree(rel, count, ref, labels), rel, count, ref)
+        keep = _consistent_views(poses, T, tol)
+        for c in range(C):
+            n_c = int(multi[c].sum())
+            if c == ref or n_c == 0 or keep[c].sum() >= 0.5 * n_c:
+                continue
+            # Most views of c disagree: its initial pose may come from a pair supported only by
+            # mis-grouped views. Place it from its own views against the other cameras' boards.
+            T_alt = _resect(c, poses, T, tol)
+            if T_alt is None:
+                continue
+            T2 = list(T)
+            T2[c] = T_alt
+            keep2 = _consistent_views(poses, T2, tol)
+            if keep2.sum() > keep.sum():
+                T, keep = T2, keep2
+                if c not in resected:
+                    resected.append(c)
+        lost = [c for c in range(C) if multi[c].any() and not keep[c].any()]
+        if lost:
+            c = lost[0]
+            raise ExtrinsicsError(
+                f"camera {labels[c]}: none of its {int(multi[c].sum())} board views in synchronised groups agrees "
+                f"with another camera's view of the same board pose (the board poses differ by more than "
+                f"{tol[0]:.0f} deg / {100 * tol[1]:.0f} cm + {100 * tol[2]:.0f} % of the distance): {_RECAPTURE_HINT}")
+        if keep_prev is not None and np.array_equal(keep, keep_prev):
+            break
+        keep_prev = keep
+        active = [[poses[c][f] if keep[c, f] else None for f in range(F)] for c in range(C)]
+    return T, count, keep, resected
 
 
 def _init_board_pose(cands: list[tuple[BoardPose, np.ndarray]]) -> np.ndarray | None:
