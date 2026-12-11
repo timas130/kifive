@@ -642,7 +642,7 @@ def test_tracker_detector_interval_and_no_person(model_dir, person_image, tmp_pa
     d2 = tmp_path / "nodet"
     d2.mkdir()
     for f in ("pose.onnx", "meta.json"):
-        os.symlink(model_dir / f, d2 / f)
+        os.link(model_dir / f, d2 / f)          # hard links: symlinks need a privilege on Windows
     q = pose2d.TopDownPose2D(d2)
     r = q.process_bgr(person_image)
     assert r.box_source == "full" and r.person and r.score > 0.5
@@ -657,13 +657,59 @@ def _load_generator():
     return mod
 
 
+#: Fixture files that do not depend on a model run (float64 numpy, no OpenCV resampling): the same
+#: bytes on every platform.
+MODEL_FREE_FILES = ("frame_320x240.i420", "frame_320x240.nv21")
+#: Tolerances for a regeneration whose model outputs differ in the last float bits (another ONNX
+#: Runtime build or CPU: arm64 NEON, AVX2 or AVX-512 kernels sum in other orders; ~1e-6 measured
+#: between two x86 kernel paths). Far below what any change of the pipeline gives.
+F32_ATOL = {"input_rtmw_192x256.f32": 1e-2, "simcc_x.f32": 1e-3, "simcc_y.f32": 1e-3}
+JSON_ABS_TOL, JSON_REL_TOL = 1e-2, 1e-4
+
+
+def _assert_json_close(new, old, path: str = "") -> None:
+    if isinstance(old, dict):
+        assert isinstance(new, dict) and list(new) == list(old), path
+        for k in old:
+            _assert_json_close(new[k], old[k], f"{path}.{k}")
+    elif isinstance(old, list):
+        assert isinstance(new, list) and len(new) == len(old), path
+        for i, (a, b) in enumerate(zip(new, old)):
+            _assert_json_close(a, b, f"{path}[{i}]")
+    elif isinstance(old, float) and not isinstance(new, bool) and isinstance(new, (int, float)):
+        assert math.isclose(new, old, rel_tol=JSON_REL_TOL, abs_tol=JSON_ABS_TOL), (path, new, old)
+    else:
+        assert new == old, (path, new, old)
+
+
 def test_fixtures_regenerate_byte_identical(model_dir, zip_cache):
+    """The committed fixtures are what the generator gives now: byte for byte where ONNX Runtime
+    reproduces the model outputs of the machine that generated them; elsewhere (other CPU / ONNX
+    Runtime build, see README.md) the model-free files byte for byte and everything else within
+    tolerances far below any change of the pipeline."""
     gen = _load_generator()
     files = gen.generate(model_dir, zip_cache / models.CATALOG["rtmw-m-256"].zip_name)
     assert sorted(files) == sorted(gen.OUTPUT_FILES)
-    for name, data in files.items():
-        committed = FIXTURES / name
-        assert committed.exists(), name
-        assert committed.read_bytes() == data, f"{name} differs from the regenerated fixture"
     again = gen.generate(model_dir, zip_cache / models.CATALOG["rtmw-m-256"].zip_name)
-    assert again == files
+    assert again == files                                   # deterministic on this machine
+    committed = {}
+    for name in files:
+        assert (FIXTURES / name).exists(), name
+        committed[name] = (FIXTURES / name).read_bytes()
+    if committed == files:
+        return
+    for name in MODEL_FREE_FILES:
+        assert files[name] == committed[name], f"{name} differs from the regenerated fixture"
+    for name, atol in F32_ATOL.items():
+        new, old = np.frombuffer(files[name], "<f4"), np.frombuffer(committed[name], "<f4")
+        assert new.shape == old.shape and np.allclose(new, old, rtol=0, atol=atol), \
+            (name, float(np.abs(new - old).max()) if new.shape == old.shape else new.shape)
+    new, old = json.loads(files["pose2d.json"]), json.loads(committed["pose2d.json"])
+    # "decoded" and "tracker" follow from the SimCC outputs (compared above) by pose2d's decode,
+    # which test_fixture_files_consistent checks on the committed files: an arg-max can move to
+    # a bin that is within the last float bits of the committed maximum (a near tie) here
+    for doc in (new, old):
+        del doc["decoded"], doc["tracker"]
+        for key in (("crop", "input"), ("simcc", "x"), ("simcc", "y")):
+            del doc[key[0]][key[1]]["sha256"]               # of the files compared above
+    _assert_json_close(new, old)
