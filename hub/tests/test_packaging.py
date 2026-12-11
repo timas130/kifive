@@ -7,6 +7,7 @@ import tomllib
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 PYPROJECT = Path(__file__).resolve().parent.parent / "pyproject.toml"
 
@@ -35,6 +36,10 @@ def test_blas_threads_are_limited_through_threadpoolctl() -> None:
 
     np.dot(np.ones(4), np.ones(4))                       # BLAS is loaded
     blas = [i for i in threadpool_info() if i["user_api"] == "blas"]
+    if not blas and "accelerate" in np.show_config(mode="dicts")["Build Dependencies"]["blas"]["name"].lower():
+        # the numpy / scipy wheels for macOS >= 14 on arm64 use Apple Accelerate, which has no
+        # thread-count API (threadpoolctl cannot see or limit it)
+        pytest.skip("numpy uses Apple Accelerate: no BLAS thread pool to limit")
     assert blas
     with limit_blas_threads(1):
         assert all(i["num_threads"] == 1 for i in threadpool_info() if i["user_api"] == "blas")
