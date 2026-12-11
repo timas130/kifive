@@ -121,7 +121,7 @@ def main() -> None:
 
     static = {'subject': 'KiFive', 'role': 0,
               'bones': [['root', -1], ['pelvis', 0], ['spine_01', 1]],
-              'curves': ['jawOpen', 'kf_contact_l']}
+              'curves': ['JawOpen', 'kf_contact_l']}
     data = kfll_static(static)
     (HERE / 'kfll_static.bin').write_bytes(data)
     vectors['kfll_static'] = {'file': 'kfll_static.bin', 'size': len(data), 'fields': static}
@@ -137,7 +137,7 @@ def main() -> None:
     (HERE / 'kfll_frame.bin').write_bytes(data)
     vectors['kfll_frame'] = {'file': 'kfll_frame.bin', 'size': len(data), 'fields': frame_ll}
 
-    face_static = {'subject': 'KiFive_Face', 'role': 1, 'bones': [], 'curves': ['jawOpen', 'eyeBlinkLeft']}
+    face_static = {'subject': 'KiFive_Face', 'role': 1, 'bones': [], 'curves': ['JawOpen', 'EyeBlinkLeft']}
     data = kfll_static(face_static)
     (HERE / 'kfll_static_basic.bin').write_bytes(data)
     vectors['kfll_static_basic'] = {'file': 'kfll_static_basic.bin', 'size': len(data), 'fields': face_static}

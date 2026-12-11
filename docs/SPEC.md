@@ -284,6 +284,11 @@ The model catalogue supplies everything model-specific (input size, mean/std, la
 }
 ```
 
+Optional keys: `"precision": "fp32" | "a16w8"` (default fp32) and `"base_id"` (the fp32 model a
+quantized variant was made from). Quantized variants get the id `<base_id>-a16w8` (made by
+`kifive-hub models quantize`); they are required for HTP v68 (Snapdragon 888 / 778G), where fp32
+graphs do not compile, and are slightly faster everywhere.
+
 `index.json` = `{"models": [<meta.json objects>]}`. Shapes in `pose.onnx`/`det.onnx` are made
 static (batch = 1) by `kifive-hub models fetch` (HTP needs static shapes).
 
@@ -404,12 +409,13 @@ ARKit-named curves in [0, 1], computed per camera from 2D face keypoints as size
 ratios and fused with weights `conf x frontality` (frontality = cos angle between head forward
 and the direction to the camera, clamp >= 0, ^2). Each curve maps a raw ratio through a
 neutral/extreme range learned online (robust 5th/95th percentiles, reset by the "neutral face"
-action), then a One Euro filter. Curves: `jawOpen, mouthClose, mouthFunnel, mouthPucker,
-mouthSmileLeft, mouthSmileRight, mouthFrownLeft, mouthFrownRight, mouthStretchLeft,
-mouthStretchRight, eyeBlinkLeft, eyeBlinkRight, eyeWideLeft, eyeWideRight, browInnerUp,
-browDownLeft, browDownRight, browOuterUpLeft, browOuterUpRight`. Extra non-ARKit curves:
-`kf_contact_l`, `kf_contact_r` (0/1), `kf_confidence` (mean body joint confidence).
-Left/Right in curve names are the **subject's** left/right (ARKit convention).
+action), then a One Euro filter. Curve names are the ARKit blendshape names in the **PascalCase**
+form Unreal and Live Link Face use (so MetaHuman / ARKit mapping pose assets work unchanged):
+`JawOpen, MouthClose, MouthFunnel, MouthPucker, MouthSmileLeft, MouthSmileRight, MouthFrownLeft,
+MouthFrownRight, MouthStretchLeft, MouthStretchRight, EyeBlinkLeft, EyeBlinkRight, EyeWideLeft,
+EyeWideRight, BrowInnerUp, BrowDownLeft, BrowDownRight, BrowOuterUpLeft, BrowOuterUpRight`.
+Extra non-ARKit curves: `kf_contact_l`, `kf_contact_r` (0/1), `kf_confidence` (mean body joint
+confidence). Left/Right in curve names are the **subject's** left/right (ARKit convention).
 
 ## 8. KiFive skeleton
 
@@ -433,6 +439,12 @@ root (0,0,0)
   thigh_l (0.09,0,0.95)  calf_l (0.09,0,0.52)  foot_l (0.09,0,0.09)  ball_l (0.09,-0.13,0.02)
 ```
 
+The hub exports this skeleton as `KiFive.glb` (`kifive-hub export-skeleton`). Unreal's glTF import
+maps glTF `(x, y, z)` m to `(x, z, y) x 100` cm and rotations `(x, y, z, w)` to `(-x, -z, -y, w)`, so
+the exporter writes positions `(x_W, z_W, -y_W)` with identity rotations; the asset then faces +Y
+with left = +X in Unreal (like Manny) and its reference pose equals the streamed rest pose. The
+root joint is the top node of the skin (no "Armature" parent node), max 4 weights per vertex.
+
 Parents: spine chain is linear (`pelvis -> spine_01 -> ... -> spine_05`), `spine_05` has
 children `neck_01`, `clavicle_l`, `clavicle_r`; `hand_l` has children `thumb_01_l` and the four
 metacarpals; each finger is linear (`index_metacarpal_l -> index_01_l -> index_02_l -> index_03_l`);
@@ -441,9 +453,11 @@ order of `kifive_hub.skeleton.BONES` (parents always precede children; `root` is
 
 ## 9. Calibration
 
-Board: ChArUco, OpenCV >= 4.8 (non-legacy pattern), default 7 x 5 squares, 55 mm squares,
-41 mm markers, `DICT_5X5_100`, printed on A3 (`kifive-hub board` writes PNG + PDF at exact
-scale). Configurable in `hub.toml`.
+Board: ChArUco, **OpenCV >= 4.14** (4.10-4.13 place ChArUco corners ~0.5 px off), non-legacy
+pattern, an odd number of rows, default 7 x 5 squares, 110 mm squares, 82 mm markers,
+`DICT_4X4_50`, printed on A1 (`kifive-hub board` writes PNG + PDF at exact scale; presets for
+A2 = 80/60 mm and A3 = 55/41 mm for close-range use). Detection needs >= ~30 px per square:
+at 3 m a 1280-px-wide phone frame gives ~300 px/m, hence 110 mm. Configurable in `hub.toml`.
 
 Steps (dashboard wizard, also CLI on saved frames):
 1. **Intrinsics** per phone (calibrate mode, JPEG every 250 ms): keep views with >= 12 corners,
@@ -466,7 +480,7 @@ File `calibration.json` (in the hub data dir):
 ```json
 {
   "version": 1, "created": "2026-12-11T10:00:00Z",
-  "board": {"cols": 7, "rows": 5, "square_m": 0.055, "marker_m": 0.041, "dictionary": "DICT_5X5_100"},
+  "board": {"cols": 7, "rows": 5, "square_m": 0.110, "marker_m": 0.082, "dictionary": "DICT_4X4_50"},
   "cameras": [
     {"device_id": "9f3c2a1b7d4e5f60", "name": "Phone A", "image_size": [1280, 720],
      "K": [[fx, 0, cx], [0, fy, cy], [0, 0, 1]], "dist": [k1, k2, p1, p2, k3],
@@ -520,10 +534,19 @@ The plugin pushes STATIC as `FLiveLinkSkeletonStaticData` (bones + `PropertyName
 
 ## 11. VMC output (optional)
 
-OSC 1.0 bundles to `host:39539` at the output rate: `/VMC/Ext/OK 1`, `/VMC/Ext/T <time>`,
-`/VMC/Ext/Root/Pos "root" p q`, one `/VMC/Ext/Bone/Pos <HumanBodyBone> p q` per mapped bone
-(local position/rotation in Unity frame relative to the **VMC hierarchy parent**, computed from
-globals), `/VMC/Ext/Blend/Val` for mapped face curves, `/VMC/Ext/Blend/Apply`. Mapping:
+OSC 1.0 to `host:39539` at the output rate. **Every numeric argument is float32 (`f`)**
+(receivers drop or zero non-float args), and each frame is sent in this order, packed into
+bundles (timetag 1 = immediately) of at most 1400 bytes per datagram: `/VMC/Ext/Root/Pos "root" p q`
+(identity at the origin), one `/VMC/Ext/Bone/Pos <HumanBodyBone> px py pz qx qy qz qw` per mapped
+bone, then `/VMC/Ext/Blend/Val <name> v` for every face curve (send 0 explicitly to release),
+`/VMC/Ext/Blend/Apply`, `/VMC/Ext/OK 1` (int, the one exception the spec defines) and
+`/VMC/Ext/T <time_s>` last (VRM4U only presents data after these trigger messages).
+Bone values: local rotation relative to the **VMC hierarchy parent** computed from globals
+(`q_local = inv(G_parent) * G_bone`, identity-rest T-pose, Unity frame: left-handed, +Y up,
+avatar faces +Z, +X = avatar's right); position = the rest offset from that parent in metres,
+except `Hips`, which carries the world position (all root motion). Blend names: VRM0 presets
+(`A I U E O Blink Blink_L Blink_R`) derived from the face curves by default, optionally the ARKit
+PascalCase names too ("perfect sync"). Mapping:
 pelvis->Hips, spine_01->Spine, spine_03->Chest, spine_05->UpperChest, neck_01->Neck,
 head->Head, clavicle->Shoulder, upperarm->UpperArm, lowerarm->LowerArm, hand->Hand,
 thigh->UpperLeg, calf->LowerLeg, foot->Foot, ball->Toes, thumb_01/02/03->Thumb
@@ -569,7 +592,12 @@ Proximal/Intermediate/Distal (Left*/Right* prefixes). Details in `docs/research/
   39600, bind 0.0.0.0), parses KFLL with the pure core, pushes static/frame data per subject,
   removes subjects silent for > 5 s, reports status ("Receiving 60 Hz", "Waiting for data").
 * `UKiFiveLiveLinkSourceFactory : ULiveLinkSourceFactory` — "KiFive" entry in the Live Link
-  "+ Source" menu with a small Slate panel (port, bind address).
+  "+ Source" menu (`GetMenuType()` overridden to SubPanel; `BuildCreationPanel`). The factory
+  lives in the **runtime** module (so presets recreate the source in packaged builds); its Slate
+  panel is built by a separate `KiFiveLiveLinkEditor` editor module through a static delegate
+  (Epic's MasterLockit pattern).
+* Shutdown never blocks while Live Link holds its lock: `RequestSourceShutdown()` signals the
+  receiver thread and returns false until it has finished (Live Link calls it again next tick).
 * `UKiFiveLiveLinkSourceSettings : ULiveLinkSourceSettings` — port, bind address.
 * `UKiFiveLiveLinkBlueprintLibrary::AddKiFiveSource(Port)` — create a source at runtime
   (packaged builds, no editor).

@@ -137,10 +137,10 @@
         ]
       ],
       "curves": [
-        "jawOpen",
+        "JawOpen",
         "kf_contact_l"
       ],
-      "static_id": 17400720
+      "static_id": 469095323
     }
   },
   "kfll_frame": {
@@ -148,7 +148,7 @@
     "size": 128,
     "fields": {
       "subject": "KiFive",
-      "static_id": 17400720,
+      "static_id": 469095323,
       "frame_seq": 9001,
       "timestamp_s": 1234.5678125,
       "transforms": [
@@ -194,10 +194,10 @@
       "role": 1,
       "bones": [],
       "curves": [
-        "jawOpen",
-        "eyeBlinkLeft"
+        "JawOpen",
+        "EyeBlinkLeft"
       ],
-      "static_id": 2215474264
+      "static_id": 2260795307
     }
   }
 }

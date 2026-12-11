@@ -78,8 +78,8 @@ class CameraCalib:
     def center_w(self) -> np.ndarray: ...                        # camera centre in world
 @dataclass
 class BoardConfig:
-    cols: int = 7; rows: int = 5; square_m: float = 0.055; marker_m: float = 0.041
-    dictionary: str = "DICT_5X5_100"
+    cols: int = 7; rows: int = 5; square_m: float = 0.110; marker_m: float = 0.082
+    dictionary: str = "DICT_4X4_50"
 @dataclass
 class Calibration:
     cameras: list[CameraCalib]
