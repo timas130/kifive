@@ -17,12 +17,30 @@ Pipeline (verified on synthetic data in docs/research/calib-camera2.md, section 
 4. **Robust rotation averaging + spanning tree**: a maximum spanning tree over inlier
    co-observation counts (rooted at the reference camera) gives the initial poses; they are then
    refined over *all* edges by IRLS chordal rotation averaging and a robust linear least-squares
-   solve for the translations (so one bad pair cannot corrupt the initial solution).
-5. **Bundle adjustment** (``scipy.optimize.least_squares``, Huber loss with ``f_scale`` = 1 px,
+   solve for the translations, both starting from the tree poses with Cauchy weights (the
+   averaged poses are kept only if they fit the edges better than the tree), so one bad pair
+   cannot corrupt the initial solution.
+5. **View consistency** (:func:`_consistent_views`): with the initial camera poses, the views of
+   one group must show the board at the same place in the reference frame (within 10 deg and
+   10 cm + 5 % of the camera-board distance, either IPPE solution). Only the largest agreeing set
+   of each group is kept: the grouping cannot tell frames of *different* boards or board
+   positions apart when they share an upload slot (several boards in view, e.g. one per phone
+   left over from a parallel intrinsics session; a board moved within the slot; a phone with a
+   wrong clock), and such views would drag the bundle adjustment into a wrong minimum. Steps 3-5
+   are repeated without the inconsistent views until the kept set is stable; a camera that
+   agrees with fewer than half of its groups is first re-initialised by resection
+   (:func:`_resect`: its board views against the board poses of the other cameras). A camera
+   left without any consistent view is an error that names it.
+6. **Bundle adjustment** (``scipy.optimize.least_squares``, Huber loss with ``f_scale`` = 1 px,
    sparse Jacobian, ``lsmr`` with tight ``atol``/``btol`` = 1e-12, which the research found
    essential) over all non-reference camera poses and all board poses (optionally per-camera
-   ``fx, fy, cx, cy, k1, k2``); then corner and group outliers are rejected and a second pass runs.
-   The metric scale comes from the board geometry; the gauge is the reference camera at identity.
+   ``fx, fy, cx, cy, k1, k2``); then corner and view outliers are rejected with per-camera robust
+   thresholds (a camera's residuals are judged against its own residual distribution, not one
+   dominated by the other cameras) and a second pass runs. If a camera would keep fewer than a
+   quarter of its views it is re-initialised by resection and the first pass repeated; a camera
+   that still keeps none is an error that names it and says why, one that keeps a few gets a
+   warning. The metric scale comes from the board geometry; the gauge is the reference camera at
+   identity.
 
 Everything here is expressed in the reference camera frame (``T_cam_ref``); ``world.py`` moves
 it to the floor frame.
@@ -31,6 +49,7 @@ it to the floor frame.
 from __future__ import annotations
 
 import bisect
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -62,6 +81,9 @@ __all__ = [
     "estimate_static_board_pose",
     "GROUP_TOLERANCE_NS",
     "SLOT_TOLERANCE_NS",
+    "CONSISTENCY_ROT_DEG",
+    "CONSISTENCY_TRANS_M",
+    "CONSISTENCY_TRANS_REL",
 ]
 
 #: SPEC 9: frames whose effective capture times are within 15 ms belong to one group.
@@ -70,6 +92,17 @@ GROUP_TOLERANCE_NS = 15_000_000
 #: 40 ms: each phone picks the frame within half a frame period of the slot time (+-17 ms at
 #: 30 fps), plus the error of the phone's own hub-time estimate.
 SLOT_TOLERANCE_NS = 40_000_000
+#: View consistency (SPEC 9): two views of one group agree when the board poses they give in the
+#: reference frame (initial camera poses) differ by less than this rotation and less than
+#: ``CONSISTENCY_TRANS_M + CONSISTENCY_TRANS_REL * distance`` (the larger camera-board distance).
+#: Far above what PnP noise and initial pose errors give (< 2 deg, a few cm), far below what
+#: frames of different boards or board positions give.
+CONSISTENCY_ROT_DEG = 10.0
+CONSISTENCY_TRANS_M = 0.10
+CONSISTENCY_TRANS_REL = 0.05
+#: What to do about a camera whose views disagree with the other cameras' (appended to errors).
+_RECAPTURE_HINT = ("several boards in view, the board moving, or a wrong clock on this phone: hold one board "
+                   "still where this phone and another phone both see it, at a few more poses, and compute again")
 
 
 class ExtrinsicsError(RuntimeError):
@@ -320,11 +353,16 @@ class ExtrinsicsResult:
     pair_counts: np.ndarray                      # (C, C) inlier co-observations
     init_rms_px: float
     outliers: int                                # corners rejected (per-view PnP + BA residual tests)
-    info: dict = field(default_factory=dict)
+    info: dict = field(default_factory=dict)     # also: per_camera_views {id: [used, total]},
+                                                 # views_inconsistent, cameras_reinitialised, warnings
 
     @property
     def ref_device(self) -> str:
         return self.device_ids[self.ref_index]
+
+    @property
+    def warnings(self) -> list[str]:
+        return list(self.info.get("warnings", []))
 
     def to_json(self) -> dict:
         return {
@@ -332,8 +370,10 @@ class ExtrinsicsResult:
             "init_rms_px": float(self.init_rms_px),
             "per_camera_rms_px": {k: float(v) for k, v in self.per_camera_rms_px.items()},
             "per_camera_obs": {k: int(v) for k, v in self.per_camera_obs.items()},
+            "per_camera_views": {k: [int(a), int(b)] for k, (a, b) in self.info.get("per_camera_views", {}).items()},
             "groups_used": len(self.groups_used), "groups_rejected": len(self.groups_rejected),
             "outliers": int(self.outliers), "pair_counts": self.pair_counts.astype(int).tolist(),
+            "cameras_reinitialised": list(self.info.get("cameras_reinitialised", [])),
             **{k: v for k, v in self.info.items() if isinstance(v, (int, float, str, bool))},
         }
 
