@@ -27,7 +27,7 @@ dependencies = [
 [project.optional-dependencies]
 # `kifive-hub models quantize --htp-check`: compile for the phones' Hexagon NPU on this PC.
 qnn = ["onnxruntime-qnn"]
-dev = ["pytest", "pytest-asyncio", "python-osc"]
+dev = ["pytest", "pytest-asyncio", "python-osc", "pygltflib", "ruff"]
 
 [project.scripts]
 kifive-hub = "kifive_hub.cli:main"
@@ -43,3 +43,4 @@ kifive_hub = ["web/*", "web/**/*"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+

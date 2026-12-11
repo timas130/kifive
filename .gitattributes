@@ -1,0 +1,17 @@
+# Keep text files LF on every platform (Windows CI checks out with core.autocrlf=true), so tests
+# that compare generated text (vectors.json, calib_slots.json, fixtures) see the committed bytes.
+* text=auto eol=lf
+
+# Windows batch files need CRLF.
+*.bat text eol=crlf
+
+# Binary test data and assets.
+*.bin binary
+*.f32 binary
+*.i420 binary
+*.nv21 binary
+*.jar binary
+*.png binary
+*.jpg binary
+*.onnx binary
+*.glb binary

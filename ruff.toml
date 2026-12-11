@@ -1,0 +1,7 @@
+# Ruff settings for every Python file in the repository (CI lint gate).
+line-length = 120
+extend-exclude = ["hub/.venv", "hub/build"]
+
+[lint]
+# Syntax errors and pyflakes (undefined names, unused imports, ...).
+select = ["E9", "F"]

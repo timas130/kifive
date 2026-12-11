@@ -1,0 +1,204 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # Explicit bash (Git Bash on Windows) runs with -eo pipefail, so "cmd | tee log" fails with cmd.
+    shell: bash
+
+# The model zips the tests need (~190 MB from download.openmmlab.com) are downloaded once by the
+# "models" job and shared through the Actions cache; the key changes with the model catalogue.
+# Failed steps are reported as annotations on the run page by .github/scripts/ci_annotate.py.
+jobs:
+  models:
+    name: Model zips
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: model-zips
+          key: model-zips-v1-${{ hashFiles('hub/kifive_hub/models.py', 'hub/tools/fetch_model_zips.py') }}
+          enableCrossOsArchive: true
+          lookup-only: true
+      - name: Download and verify the model zips
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          python -m pip install numpy 2>&1 | tee fetch.log
+          python hub/tools/fetch_model_zips.py model-zips --extract 2>&1 | tee -a fetch.log
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: model-zips
+          key: model-zips-v1-${{ hashFiles('hub/kifive_hub/models.py', 'hub/tools/fetch_model_zips.py') }}
+          enableCrossOsArchive: true
+      - name: Report failures
+        if: failure()
+        run: python .github/scripts/ci_annotate.py --log fetch.log
+
+  lint:
+    name: Lint and generated files
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: hub/pyproject.toml
+      - name: Install the hub
+        run: python -m pip install -e "hub[dev]" 2>&1 | tee lint.log
+      - name: Ruff
+        run: ruff check --output-format=github hub protocol/testvectors unreal/KiFiveLiveLink/Tests/tools .github/scripts
+      - name: Golden protocol vectors are up to date
+        run: |
+          python protocol/testvectors/generate.py 2>&1 | tee -a lint.log
+          python protocol/testvectors/generate_calib_slots.py 2>&1 | tee -a lint.log
+          git diff --exit-code --stat -- protocol/testvectors 2>&1 | tee -a lint.log
+      - name: Unreal hub fixtures are up to date
+        run: |
+          python unreal/KiFiveLiveLink/Tests/tools/make_hub_fixture.py 2>&1 | tee -a lint.log
+          git diff --exit-code --stat -- unreal/KiFiveLiveLink/Tests/fixtures 2>&1 | tee -a lint.log
+      - name: No untracked generated files
+        run: |
+          git status --porcelain | tee -a lint.log
+          test -z "$(git status --porcelain)"
+      - name: Report failures
+        if: failure()
+        run: python .github/scripts/ci_annotate.py --log lint.log
+
+  hub:
+    name: Hub (${{ matrix.os }}, Python ${{ matrix.python }})
+    needs: models
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.11" }
+          - { os: ubuntu-latest, python: "3.13" }
+          - { os: ubuntu-latest, python: "3.14" }
+          - { os: windows-latest, python: "3.11" }
+          - { os: windows-latest, python: "3.14" }
+          - { os: macos-latest, python: "3.14" }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: hub/pyproject.toml
+      - uses: actions/cache/restore@v4
+        with:
+          path: model-zips
+          key: model-zips-v1-${{ hashFiles('hub/kifive_hub/models.py', 'hub/tools/fetch_model_zips.py') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - name: Install the hub
+        run: python -m pip install -e "hub[dev]" 2>&1 | tee install.log
+      - name: Tests
+        working-directory: hub
+        env:
+          KIFIVE_MODEL_CACHE: ${{ github.workspace }}/model-zips
+          PYTHONUNBUFFERED: "1"
+        run: python -m pytest -q -ra -W error::RuntimeWarning --junitxml=pytest-results.xml 2>&1 | tee pytest.log
+      - name: Report failures
+        if: failure()
+        run: python .github/scripts/ci_annotate.py --junit hub/pytest-results.xml --log install.log hub/pytest.log
+
+  android:
+    name: Android app
+    needs: models
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0"
+      - uses: gradle/actions/setup-gradle@v6
+      - uses: actions/cache/restore@v4
+        with:
+          path: model-zips
+          key: model-zips-v1-${{ hashFiles('hub/kifive_hub/models.py', 'hub/tools/fetch_model_zips.py') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - name: Unit tests (with the real RTMW + YOLOX models), APK, lint
+        env:
+          KIFIVE_MODEL_DIR: ${{ github.workspace }}/model-zips/rtmw-dw-l-m_simcc-cocktail14_270e-256x192_20231122
+          KIFIVE_DET_MODEL: ${{ github.workspace }}/model-zips/yolox_tiny_8xb8-300e_humanart-6f3252f9/20230928/yolox_onnx/yolox_tiny_8xb8-300e_humanart-6f3252f9/end2end.onnx
+        run: ./gradlew --stacktrace :core:test :app:assembleDebug :app:lintDebug 2>&1 | tee gradle.log
+      - name: Report failures
+        if: failure()
+        run: python3 ../.github/scripts/ci_annotate.py --junit 'core/build/test-results/test/*.xml' --log gradle.log
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-reports
+          path: |
+            android/core/build/reports/tests/
+            android/core/build/test-results/
+            android/app/build/reports/lint-results-debug.*
+          retention-days: 14
+      - name: Upload the debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: kifive-capture-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+
+  unreal-core:
+    name: Unreal plugin core (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "GCC, C++17, ASan+UBSan", os: ubuntu-latest, cxx: g++, std: "17", sanitize: "ON" }
+          - { name: "Clang, C++20, ASan+UBSan", os: ubuntu-latest, cxx: clang++, std: "20", sanitize: "ON" }
+          - { name: "Apple Clang, C++20, ASan+UBSan", os: macos-latest, cxx: clang++, std: "20", sanitize: "ON" }
+          - { name: "MSVC, C++20", os: windows-latest, cxx: "", std: "20", sanitize: "OFF" }
+    steps:
+      - uses: actions/checkout@v6
+      - name: Configure
+        run: >
+          cmake -S unreal/KiFiveLiveLink/Tests -B build
+          ${{ matrix.cxx && format('-DCMAKE_CXX_COMPILER={0}', matrix.cxx) || '' }}
+          -DCMAKE_CXX_STANDARD=${{ matrix.std }}
+          -DKIFIVE_SANITIZE=${{ matrix.sanitize }}
+          2>&1 | tee cxx.log
+      - name: Build
+        run: cmake --build build --config RelWithDebInfo --parallel 2>&1 | tee -a cxx.log
+      - name: Test
+        run: ctest --test-dir build -C RelWithDebInfo --output-on-failure --output-junit ctest-results.xml 2>&1 | tee -a cxx.log
+      - name: Report failures
+        if: failure()
+        run: python3 .github/scripts/ci_annotate.py --junit build/ctest-results.xml --log cxx.log --lines 80 || python .github/scripts/ci_annotate.py --junit build/ctest-results.xml --log cxx.log --lines 80
