@@ -221,8 +221,10 @@ offers discovered hubs; a manually entered `host[:port]` is always possible.
    physical lens. Frames that arrive while the inference thread is busy are dropped
    (`acquireLatestImage`), never queued.
 2. **Upright rotation** `theta` (degrees, clockwise rotation that makes the person upright in the
-   crop): from the gravity vector projected into the sensor image plane, quantised to 90 deg
-   unless the user picks "continuous"; overridable (0/90/180/270). Sent in STATUS.
+   crop, same sense as `SENSOR_ORIENTATION`: a back camera with orientation 90 on a phone held
+   upright in portrait gives `theta = 90`): from the gravity vector projected into the sensor
+   image plane, quantised to 90 deg unless the user picks "continuous"; overridable
+   (0/90/180/270). Sent in STATUS.
 3. **Person box**: if the previous frame's tracked box is valid (>= 6 body keypoints 0..22 with
    conf >= 0.3), box = min/max of those keypoints expanded by 10 % per side; otherwise run the
    detector. The detector also runs every `detector_interval` frames (default 30) and its best
@@ -235,8 +237,10 @@ offers discovered hubs; a manually entered `host[:port]` is always possible.
 5. **Pose crop** (mmpose TopDownGetBboxCenterScale + TopDownAffine): center = box center,
    scale = box size x 1.25, then fix aspect to `w/h = input_w/input_h` by growing the short side.
    Build the 2x3 affine that maps the rotated box to the model input (`input_w x input_h`,
-   192x256 for RTMW-256) exactly like mmpose `get_warp_matrix(center, scale, rot=theta,
-   output_size)`; sample the YUV image bilinearly through the inverse map (out-of-image = 0
+   192x256 for RTMW-256) exactly like mmpose `get_warp_matrix(center, scale, rot=-theta,
+   output_size)` (mmpose's `rot` turns the crop content counter-clockwise, hence the minus;
+   exact geometry and golden values: `protocol/testvectors/pose2d/README.md`); sample the
+   YUV image bilinearly through the inverse map (out-of-image = 0
    in RGB before normalisation), convert BT.601 full-range YUV -> RGB, normalise **RGB** with
    mean (123.675, 116.28, 103.53) and std (58.395, 57.12, 57.375), write NCHW float32.
 6. **Pose model** outputs `simcc_x [1,K,2*input_w]`, `simcc_y [1,K,2*input_h]`.
