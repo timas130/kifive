@@ -65,9 +65,19 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(kifive_core_tests PRIVATE ${KIFIVE_SAN})
   endif()
 elseif(MSVC)
-  target_compile_options(kifive_core PRIVATE /W4 /permissive- /EHs-c- /GR-)
-  target_compile_options(kifive_core_tests PRIVATE /W4 /permissive-)
+  # Same model as above: core AND tests without exceptions and RTTI (kf_test.h uses neither).
+  # _HAS_EXCEPTIONS must be identical in every translation unit linked into one binary: the MSVC
+  # STL defines std::exception and its inline code differently with _HAS_EXCEPTIONS=0, so mixing it
+  # with exception-enabled test code is an ODR violation. CMake's default /EHsc and /GR are removed
+  # so that /EHs-c- and /GR- do not trigger "D9025: overriding '/EHs' with '/EHs-'".
+  string(REGEX REPLACE "/EH[a-z-]*" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+  string(REGEX REPLACE "/GR-?" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+  set(KIFIVE_COMMON_FLAGS /W4 /permissive- /EHs-c- /GR-)
+  target_compile_options(kifive_core PRIVATE ${KIFIVE_COMMON_FLAGS})
+  target_compile_options(kifive_core_tests PRIVATE ${KIFIVE_COMMON_FLAGS})
   target_compile_definitions(kifive_core PRIVATE _HAS_EXCEPTIONS=0)
+  # The tests use std::getenv (C4996 "may be unsafe" in the UCRT).
+  target_compile_definitions(kifive_core_tests PRIVATE _HAS_EXCEPTIONS=0 _CRT_SECURE_NO_WARNINGS)
   if(KIFIVE_WERROR)
     target_compile_options(kifive_core PRIVATE /WX)
   endif()
