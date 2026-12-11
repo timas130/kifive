@@ -420,12 +420,12 @@ def make_udp_socket(host: str, port: int, rcvbuf: int = 4 << 20) -> socket.socke
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         size = int(rcvbuf)
-        while size >= 1 << 16:
+        while size > 0:
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
                 break
             except OSError:          # macOS / BSD refuse a size above kern.ipc.maxsockbuf (Linux caps it)
-                size //= 2
+                size = size // 2 if size > 1 << 16 else 0
         disable_udp_connreset(sock)
         sock.bind((host, int(port)))
         sock.setblocking(False)

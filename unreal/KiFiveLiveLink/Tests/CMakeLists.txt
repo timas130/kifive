@@ -66,10 +66,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   endif()
 elseif(MSVC)
   # Same model as above: core AND tests without exceptions and RTTI (kf_test.h uses neither).
-  # _HAS_EXCEPTIONS must be identical in every translation unit linked into one binary: the MSVC
-  # STL defines std::exception and its inline code differently with _HAS_EXCEPTIONS=0, so mixing it
-  # with exception-enabled test code is an ODR violation. CMake's default /EHsc and /GR are removed
-  # so that /EHs-c- and /GR- do not trigger "D9025: overriding '/EHs' with '/EHs-'".
+  # _HAS_EXCEPTIONS must be identical in every translation unit linked into one binary: with
+  # _HAS_EXCEPTIONS=0 the MSVC STL defines std::bad_alloc, std::length_error, ... (and the inline
+  # code that raises them) differently, so linking such a core into exception-enabled test code is
+  # an ODR violation. CMake's default /EHsc and /GR are removed so that /EHs-c- and /GR- do not
+  # trigger "D9025: overriding '/EHs' with '/EHs-'".
   string(REGEX REPLACE "/EH[a-z-]*" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
   string(REGEX REPLACE "/GR-?" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
   set(KIFIVE_COMMON_FLAGS /W4 /permissive- /EHs-c- /GR-)

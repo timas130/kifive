@@ -163,7 +163,7 @@ public:
 	 * (size mismatches, parents not preceding children, mapping out of range).
 	 */
 	bool Configure(const SourceSkeleton& Source, const std::vector<Vec3>& SourceRestLocalTranslations, const TargetSkeleton& Target,
-		const std::vector<int>& SourceToTarget, const Options& Opt, std::string* Error = nullptr);
+		const std::vector<int>& SourceToTargetMap, const Options& Opt, std::string* Error = nullptr);
 
 	bool IsConfigured() const { return bConfigured; }
 	void Reset();

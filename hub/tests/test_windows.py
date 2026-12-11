@@ -148,8 +148,8 @@ def windows(monkeypatch: pytest.MonkeyPatch):
 
 def _rcvbuf_limit() -> int | None:
     """The largest ``SO_RCVBUF`` an unprivileged socket can get, where the OS caps it below the
-    hub's request: Linux ``net.core.rmem_max`` (e.g. 208 KiB on CI runners; ``getsockopt``
-    reports twice the value set). ``None`` where no such cap applies (Windows, macOS)."""
+    hub's request: Linux ``net.core.rmem_max`` (kernel default 208 KiB; ``getsockopt`` reports
+    twice the value set). ``None`` where no such cap applies (Windows, macOS)."""
     try:
         return 2 * int(Path("/proc/sys/net/core/rmem_max").read_text(encoding="ascii"))
     except (OSError, ValueError):

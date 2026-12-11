@@ -48,6 +48,12 @@ def main() -> None:
     frames = []
     for k in range(4):
         local_rot = np.array([random_quat_wxyz(rng, 0.0 if i == 0 else 70.0) for i in range(sk.NUM_BONES)])
+        # np.sin/np.cos and the BLAS dot product of np.linalg.norm differ in the last bit between CPUs
+        # (numpy's AVX-512 SVML loops vs libm, OpenBLAS kernels). Round to float32 (the wire precision)
+        # and renormalise with elementwise arithmetic only, so that everything below - and
+        # hub_fixture.json, which CI regenerates and compares byte for byte - is the same everywhere.
+        local_rot = local_rot.astype(np.float32).astype(np.float64)
+        local_rot /= np.sqrt(np.sum(local_rot * local_rot, axis=-1, keepdims=True))
         local_pos = rest.copy()
         local_pos[sk.BONE_INDEX["pelvis"]] = [rng.uniform(-1, 1), rng.uniform(-1, 1), rng.uniform(0.7, 1.0)]
         g_rot, g_pos = sk.fk(local_rot, local_pos)

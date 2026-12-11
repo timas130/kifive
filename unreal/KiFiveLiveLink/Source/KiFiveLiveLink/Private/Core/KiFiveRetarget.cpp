@@ -193,7 +193,7 @@ void HumanoidRetargeter::Reset()
 }
 
 bool HumanoidRetargeter::Configure(const SourceSkeleton& Source, const std::vector<Vec3>& SourceRestLocalTranslations,
-	const TargetSkeleton& Target, const std::vector<int>& SourceToTarget, const Options& Opt, std::string* Error)
+	const TargetSkeleton& Target, const std::vector<int>& SourceToTargetMap, const Options& Opt, std::string* Error)
 {
 	using namespace retarget_detail;
 	Reset();
@@ -207,7 +207,7 @@ bool HumanoidRetargeter::Configure(const SourceSkeleton& Source, const std::vect
 
 	const std::size_t Ns = Source.names.size();
 	const std::size_t Nt = Target.names.size();
-	if (Source.parents.size() != Ns || SourceRestLocalTranslations.size() != Ns || SourceToTarget.size() != Ns)
+	if (Source.parents.size() != Ns || SourceRestLocalTranslations.size() != Ns || SourceToTargetMap.size() != Ns)
 	{
 		return Fail("source skeleton arrays have inconsistent sizes");
 	}
@@ -223,7 +223,7 @@ bool HumanoidRetargeter::Configure(const SourceSkeleton& Source, const std::vect
 	{
 		return Fail("target skeleton: a parent does not precede its child");
 	}
-	for (int T : SourceToTarget)
+	for (int T : SourceToTargetMap)
 	{
 		if (T < -1 || (T >= 0 && static_cast<std::size_t>(T) >= Nt))
 		{
@@ -243,7 +243,7 @@ bool HumanoidRetargeter::Configure(const SourceSkeleton& Source, const std::vect
 	TgtToSrc.assign(Nt, -1);
 	for (std::size_t I = 0; I < Ns; ++I)
 	{
-		const int T = SourceToTarget[I];
+		const int T = SourceToTargetMap[I];
 		if (T < 0)
 		{
 			continue;
