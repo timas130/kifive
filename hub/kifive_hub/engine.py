@@ -7,6 +7,7 @@ for every decoded FRAME (with the capture time already mapped to hub time by the
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import asdict, dataclass, fields
 
@@ -223,6 +224,50 @@ class FusionEngine:
             return
         self.triangulator = Triangulator(calibration.cameras, self.layout, self.cfg.triangulation_config())
         self._kp = np.zeros((len(calibration.cameras), self.layout.num_kpts, 3), dtype=np.float32)
+
+    # ------------------------------------------------------------------ runtime settings
+    # Public setters for settings changed at runtime (dashboard). Use these instead of touching
+    # ``filter`` / ``buffers`` / ``solver`` attributes directly.
+    def set_filter_strength(self, strength: float) -> float:
+        """Scale every One Euro ``min_cutoff`` and ``beta`` by ``1/strength`` relative to the
+        configured values (1 = as configured, > 1 = smoother). Clamped to [0.1, 10]; non-finite
+        values raise ``ValueError``. Returns the applied strength."""
+        st = float(strength)
+        if not math.isfinite(st):
+            raise ValueError(f"filter strength must be finite, got {strength!r}")
+        st = float(np.clip(st, 0.1, 10.0))
+        mc, beta = self._filter_params()
+        self.filter.min_cutoff[:] = mc / st
+        self.filter.beta[:] = beta / st
+        return st
+
+    def set_fixed_delay(self, delay_ms: float | None) -> float | None:
+        """``None`` = adaptive delay within the configured [min, max]; a number = fixed delay in
+        ms (clamped to [0, 1000]). Non-finite values raise ``ValueError``. Returns the applied
+        value."""
+        d = self.buffers.delay
+        c = self.cfg
+        if delay_ms is None:
+            d.min_ns, d.max_ns = float(c.delay_min_ms) * 1e6, float(c.delay_max_ms) * 1e6
+            return None
+        v = float(delay_ms)
+        if not math.isfinite(v):
+            raise ValueError(f"delay must be finite, got {delay_ms!r}")
+        v = float(np.clip(v, 0.0, 1000.0))
+        d.min_ns = d.max_ns = v * 1e6
+        return v
+
+    def set_proportions_mode(self, mode: str) -> None:
+        """``"standard"`` (UE5 Mannequin proportions) or ``"actor"`` (measured)."""
+        if mode not in ("standard", "actor"):
+            raise ValueError(f"unknown proportions mode {mode!r}")
+        self.cfg.proportions_mode = mode
+        self.solver.cfg.proportions_mode = mode
+
+    def sample_keypoints(self, device_id: str, t_hub_ns: int):
+        """Interpolated 2D keypoints ``(K, 3)`` of one phone at hub time ``t_hub_ns`` (or None),
+        plus the sample info; used by the calibration refinement collectors."""
+        return self.buffers.sample(device_id, int(t_hub_ns))
 
     @property
     def delay_ns(self) -> int:
