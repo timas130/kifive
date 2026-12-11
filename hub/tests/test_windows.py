@@ -154,18 +154,14 @@ def _rcvbuf_limit() -> int | None:
 
 
 def test_udp_sockets_do_not_report_icmp_unreachable(windows) -> None:
-    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    default_rcvbuf = probe.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
-    probe.close()
     sock = make_udp_socket("127.0.0.1", 0)
     try:
         ioctls = [c for c in windows if c[1] == "WSAIoctl"]
         assert [(c[0], c[2], c[3], c[4], c[5]) for c in ioctls] == [
             ("ws2_32", sock.fileno(), SIO_UDP_CONNRESET, 0, 4), ("ws2_32", sock.fileno(), SIO_UDP_NETRESET, 0, 4)]
-        # the receive buffer is raised to 4 MiB, or as far as the OS allows
-        rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        # the receive buffer is raised (to 4 MiB), as far as the OS allows
         limit = _rcvbuf_limit()
-        assert rcvbuf >= (1 << 20 if limit is None else min(1 << 20, limit, max(limit, default_rcvbuf)))
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) >= min(1 << 20, limit or 1 << 20)
         assert not sock.getblocking()
     finally:
         sock.close()

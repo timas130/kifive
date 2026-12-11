@@ -418,11 +418,13 @@ def make_udp_socket(host: str, port: int, rcvbuf: int = 4 << 20) -> socket.socke
     connection-reset reports disabled (:func:`disable_udp_connreset`)."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        if rcvbuf:
+        size = int(rcvbuf)
+        while size >= 1 << 16:
             try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(rcvbuf))
-            except OSError:
-                pass
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+                break
+            except OSError:          # macOS / BSD refuse a size above kern.ipc.maxsockbuf (Linux caps it)
+                size //= 2
         disable_udp_connreset(sock)
         sock.bind((host, int(port)))
         sock.setblocking(False)
