@@ -85,6 +85,50 @@ class ProtocolVectorsTest {
     }
 
     @Test
+    fun frameConvertedFlagBit3() {
+        // PERSON | TS_CONVERTED (0x09): the phone converted UNKNOWN-source (uptime) timestamps
+        val name = "kfv1_frame_converted"
+        val f = fields(name)
+        assertEquals(Kfv1.FLAG_PERSON or Kfv1.FLAG_TS_CONVERTED, f["flags"].i())
+        assertEquals(0x09, f["flags"].i())
+        val p = Kfv1.decode(bin(name)) as FramePacket
+        assertEquals(0x09, p.flags)
+        assertEquals(0, p.flags and Kfv1.FLAG_TS_REALTIME)
+        assertEquals(f["device_id"], DeviceId.toHex(p.deviceId))
+        assertEquals((f["frame_seq"] as Number).toLong(), p.frameSeq)
+        assertEquals((f["capture_ts_ns"] as Number).toLong(), p.captureTsNs)
+        assertEquals(f["layout_id"].i(), p.layoutId)
+        assertArrayEquals(f["bbox"].dArr(), p.bbox, 0.0)
+        val dec = f["decoded_keypoints"].l()
+        assertEquals(dec.size, p.numKpts)
+        for ((i, kp) in dec.withIndex()) {
+            val e = kp.dArr()
+            assertEquals(e[0], p.keypoints[3 * i], 0.0, "x[$i]")
+            assertEquals(e[1], p.keypoints[3 * i + 1], 0.0, "y[$i]")
+            assertEquals(e[2], p.keypoints[3 * i + 2], 1e-15, "conf[$i]")
+        }
+        assertArrayEquals(bin(name), Kfv1.encodeFrame(p))
+        // what the app builds for such a frame: FrameFactory sets bit3 from CaptureInfo.timestampConverted
+        val kp = f["keypoints"].l().map { it.dArr() }
+        val built = FramePacket(
+            deviceId = DeviceId.parse(f["device_id"] as String)!!,
+            frameSeq = (f["frame_seq"] as Number).toLong(),
+            captureTsNs = (f["capture_ts_ns"] as Number).toLong(),
+            exposureNs = (f["exposure_ns"] as Number).toLong(),
+            rollingSkewNs = (f["rolling_skew_ns"] as Number).toLong(),
+            imageW = f["image_w"].i(),
+            imageH = f["image_h"].i(),
+            layoutId = f["layout_id"].i(),
+            inferTimeMs = f["infer_time_100us"].i() / 10.0,
+            personScore = f["person_score_q"].i() / 1000.0,
+            bbox = f["bbox"].dArr(),
+            flags = Kfv1.FLAG_PERSON or Kfv1.FLAG_TS_CONVERTED,
+            keypoints = DoubleArray(3 * kp.size) { kp[it / 3][it % 3] },
+        )
+        assertArrayEquals(bin(name), Kfv1.encodeFrame(built))
+    }
+
+    @Test
     fun syncPing() {
         val f = fields("kfv1_sync_ping")
         val p = Kfv1.decode(bin("kfv1_sync_ping")) as SyncPing
@@ -179,7 +223,7 @@ class ProtocolVectorsTest {
     fun allVectorsCovered() {
         // guard: a new golden vector must get a test here
         val known = setOf(
-            "kfv1_frame", "kfv1_sync_ping", "kfv1_sync_pong", "kfv1_hello",
+            "kfv1_frame", "kfv1_frame_converted", "kfv1_sync_ping", "kfv1_sync_pong", "kfv1_hello",
             "kfll_static", "kfll_frame", "kfll_static_basic",
         )
         assertEquals(known, vectors.keys)

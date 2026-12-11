@@ -48,6 +48,10 @@ MODES = ("idle", "preview", "track", "calibrate")
 #: Pings over which the phone takes its hub-time estimate (SPEC 9 step 2).
 SLOT_PINGS = 64
 
+#: A calibration slot this far (ns) before the last one used means the hub clock went back (the
+#: hub PC restarted): the slot sequence restarts instead of waiting for the old slot number.
+CALIB_SLOT_RESTART_NS = 2_000_000_000
+
 
 @dataclass
 class NetSim:
@@ -280,7 +284,7 @@ class PhoneClient(asyncio.DatagramProtocol):
             return
         if t_recv is None:
             t_recv = self.clock_ns()
-        self._ping_offsets.append(t_recv - ping.t_hub_send_ns)
+        self.note_ping(ping.t_hub_send_ns, t_recv)
         if self.net is None:
             pong = P.SyncPong(self.device_id, ping.seq, ping.t_hub_send_ns, t_recv, self.clock_ns())
             self._raw_send(P.encode_pong(pong))
@@ -345,6 +349,10 @@ class PhoneClient(asyncio.DatagramProtocol):
         return default if v is None else v
 
     # ------------------------------------------------------------------ hub time and upload slots
+    def note_ping(self, t_hub_send_ns: int, t_phone_recv_ns: int) -> None:
+        """One SYNC_PING for the hub-time estimate: its ``t_hub_send_ns`` and the phone's receive stamp."""
+        self._ping_offsets.append(int(t_phone_recv_ns) - int(t_hub_send_ns))
+
     def hub_offset_ns(self) -> int | None:
         """Estimated phone - hub clock offset: the smallest ``t_phone_recv - t_hub_send`` of the
         last 64 pings (the ping with the least network delay); ``None`` before the first ping."""
@@ -362,17 +370,22 @@ class PhoneClient(asyncio.DatagramProtocol):
         """The hub-time slot ``k = floor(hub_est(t_eff) / interval + 0.5)`` of a calibrate-mode
         upload of the frame whose effective capture time is ``t_eff_phone_ns``, when that frame is
         the one of slot ``k`` (within half a frame period of ``k * interval``) and slot ``k`` is
-        newer than :attr:`last_calib_slot`; else ``None`` (also before the first ping: then the
-        phone uploads on a free-running timer without a slot). The caller sets
-        :attr:`last_calib_slot` to the returned slot whether it uploads or, busy, skips it."""
+        newer than :attr:`last_calib_slot` (or more than :data:`CALIB_SLOT_RESTART_NS` older: the
+        hub clock went back, the sequence restarts); else ``None`` (also before the first ping: then
+        the phone uploads on a free-running timer without a slot). The caller sets
+        :attr:`last_calib_slot` to the returned slot whether it uploads or, busy, skips it.
+
+        This is the reference of the Android phone (``CalibSlotPicker``); both are pinned by
+        ``protocol/testvectors/calib_slots.json`` (integer arithmetic only)."""
         est = self.hub_estimate(t_eff_phone_ns)
         if est is None:
             return None
         interval = self.calib_interval_ns()
-        k = (est + interval // 2) // interval
+        k = (2 * est + interval) // (2 * interval)          # floor(est / interval + 0.5), exact
         if 2 * abs(est - k * interval) > frame_period_ns:
             return None
-        if self.last_calib_slot is not None and k <= self.last_calib_slot:
+        last = self.last_calib_slot
+        if last is not None and k <= last and last - k <= CALIB_SLOT_RESTART_NS // interval:
             return None
         return int(k)
 

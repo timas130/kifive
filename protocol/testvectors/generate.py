@@ -99,6 +99,23 @@ def main() -> None:
         for x, y, c in frame['keypoints']]
     vectors['kfv1_frame'] = {'file': 'kfv1_frame.bin', 'size': len(data), 'fields': frame}
 
+    # flags bit3 TS_CONVERTED (timestamp source UNKNOWN, converted to elapsedRealtime) with PERSON,
+    # without TS_REALTIME (SPEC 2.2, 4.2)
+    conv = {
+        'flags': 0b1001, 'device_id': '00000000000000c3', 'frame_seq': 4294967295,
+        'capture_ts_ns': 7012345678901234, 'exposure_ns': 8333333, 'rolling_skew_ns': 9999999,
+        'image_w': 1920, 'image_h': 1080, 'layout_id': 2, 'infer_time_100us': 65535,
+        'person_score_q': 1000, 'bbox': [-5, 0, 1919, 1079],
+        'keypoints': [[0.0625, 1079.9375, 1.0], [960.0, 540.0, 0.0039]],
+    }
+    data = frame_packet(conv)
+    (HERE / 'kfv1_frame_converted.bin').write_bytes(data)
+    conv['decoded_keypoints'] = [
+        [max(-32768, min(32767, q(x * 8))) / 8, max(-32768, min(32767, q(y * 8))) / 8,
+         max(0, min(255, q(max(0.0, min(1.0, c)) * 255))) / 255]
+        for x, y, c in conv['keypoints']]
+    vectors['kfv1_frame_converted'] = {'file': 'kfv1_frame_converted.bin', 'size': len(data), 'fields': conv}
+
     ping = {'seq': 77, 't_hub_send_ns': 987654321098765}
     data = kfv1_header(0x20) + struct.pack('<Iq', ping['seq'], ping['t_hub_send_ns'])
     (HERE / 'kfv1_sync_ping.bin').write_bytes(data)

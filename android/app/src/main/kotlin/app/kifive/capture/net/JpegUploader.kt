@@ -4,6 +4,7 @@ import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
 import android.util.Log
+import app.kifive.capture.core.net.UploadRequest
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -107,18 +108,26 @@ class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
             doOutput = true
             useCaches = false
             setFixedLengthStreamingMode(body.size)
-            setRequestProperty("Content-Type", "image/jpeg")
-            setRequestProperty("X-KF-Timestamp", job.captureTsNs.toString())
-            setRequestProperty("X-KF-Exposure", job.exposureNs.toString())
-            setRequestProperty("X-KF-Skew", job.skewNs.toString())
-            setRequestProperty("X-KF-Seq", job.seq.toString())
-            setRequestProperty("X-KF-Kind", job.kind.wire)
-            job.slot?.let { setRequestProperty("X-KF-Slot", it.toString()) }
+            for ((k, v) in UploadRequest.headers(job.kind.wire, job.captureTsNs, job.exposureNs, job.skewNs, job.seq, job.slot)) {
+                setRequestProperty(k, v)
+            }
         }
         try {
             conn.outputStream.use { it.write(body) }
             val code = conn.responseCode
-            if (code !in 200..299) throw IOException("POST ${job.url} -> HTTP $code")
+            if (code !in 200..299) {
+                // e.g. 409 "capture timestamps do not match the hub clock": dropped, never retried
+                val msg = try {
+                    conn.errorStream?.bufferedReader()?.use { r ->
+                        val cb = CharArray(300)
+                        val n = r.read(cb)
+                        if (n > 0) String(cb, 0, n) else null
+                    }
+                } catch (_: IOException) {
+                    null
+                }
+                throw IOException(UploadRequest.errorText(code, msg))
+            }
         } finally {
             conn.disconnect()
         }

@@ -1,0 +1,161 @@
+# kifive
+
+kifive is a markerless motion-capture system built from three or more Snapdragon Android phones,
+a Python hub on a PC and a Live Link plugin for Unreal Engine 5.5 or newer. It captures the
+**body, the fingers and the face** of one actor and streams the result to Unreal in real time.
+
+Each phone runs a 2D whole-body keypoint model (RTMW, 133 keypoints, or RTMPose Halpe-26) on its
+Hexagon NPU and sends the keypoints with exact capture timestamps over Wi-Fi. The hub synchronises
+the phone clocks, triangulates the keypoints in 3D, filters them, solves bone rotations for a
+64-bone skeleton named like the UE5 Mannequin, computes ARKit face curves and sends everything to
+Unreal (Live Link) and optionally to VRM tools (VMC protocol).
+
+```
+   PHONES (android/)             PC: HUB (hub/)                        UNREAL 5.5+ (unreal/)
++-----------------------+        +----------------------------+        +---------------------------+
+| Camera2 720p @ 60 fps |  KFV1  | clock sync                 |  KFLL  | KiFiveLiveLink plugin     |
+| YOLOX-tiny person box | -----> | buffers, interpolation     | -----> | Live Link source KiFive   |
+| RTMW 2D keypoints     |  UDP   | triangulation, One Euro    |  UDP   | subjects: KiFive,         |
+|   on the Hexagon NPU  |  39500 | rotation solve, foot IK    |  39600 |   KiFive_Face             |
+|                       |        | ARKit face curves          |        | Live Link Pose node       |
+| calibration / preview |  HTTP  | calibration wizard         |        | KiFive Humanoid Retarget  |
+|   JPEGs, model files  | <----> | dashboard, recorder        |        +---------------------------+
+|                       |  39580 |                            |  VMC   +---------------------------+
+|                       | <----- | discovery beacon           | -----> | VRM tools (optional)      |
++-----------------------+  39501 +----------------------------+  39539 +---------------------------+
+    x 3 or more                  dashboard: http://<pc>:39580/
+```
+
+## Components
+
+| Path | What | Language / build |
+|---|---|---|
+| `android/` | Capture app `app.kifive.capture`: `:core` (pure JVM: protocol, image sampling, SimCC decode, tracker, timing) and `:app` (Camera2, ONNX Runtime 1.30 with the Qualcomm QNN HTP plugin EP, CPU/XNNPACK fallback, Compose UI). See `android/README.md`. | Kotlin 2.5, Gradle 9.9.4 wrapper, AGP 9.5.3 |
+| `hub/` | Python package `kifive_hub` with the `kifive-hub` CLI: `run`, `sim`, `virtual-phone`, `replay`, `board`, `models`, `export-skeleton`, `calibrate`, `config`. Dashboard at `http://<pc>:39580/`. | Python >= 3.11 |
+| `unreal/KiFiveLiveLink/` | UE 5.5+ plugin: Live Link source (runtime module), its "+ Source" panel (editor module), the *Add KiFive Live Link Source* Blueprint node and the *KiFive Humanoid Retarget Asset*. Its protocol and retarget math live in a pure C++17 core tested with CMake. See `unreal/KiFiveLiveLink/README.md`. | C++ (UBT), core: CMake |
+| `protocol/testvectors/` | Golden packets shared by the Python, Kotlin and C++ tests; `pose2d/` fixtures for the phone pipeline. | |
+| `docs/SPEC.md` | The master contract: packets, coordinate frames, timing, fusion, skeleton, calibration, plugin. | |
+| `docs/SETUP.md` | Step-by-step guide for a real rig (phones, PC, router, Unreal). | |
+| `docs/hub-interfaces.md`, `docs/research/` | Hub module seams; verified API research (ONNX Runtime QNN, Camera2 + calibration, Live Link, VMC, keypoint layouts). | |
+
+## Requirements
+
+* **Phones:** 3 or more Android 12+ (API 31+) phones with a Snapdragon SoC; 4 or more give better
+  coverage. Snapdragon 8 Gen 1 or newer run the default fp32 model on the NPU; Snapdragon 888 /
+  778G (HTP v68) and 7 Gen 4 need the quantized variant (`kifive-hub models quantize`). Other
+  phones fall back to the CPU, which is much slower.
+* **PC:** Windows (usually the PC that runs Unreal), Linux or macOS with Python 3.11 or newer
+  (3.12 or 3.13 recommended), on the same network as the phones.
+* **Unreal Engine 5.5 or newer** with a C++ toolchain to build the plugin (Visual Studio 2022 on
+  Windows).
+* **Network:** a dedicated 5 GHz or 6 GHz Wi-Fi router; no internet connection is needed once the
+  models are downloaded.
+
+## Quick start without hardware (simulator)
+
+The simulator plays three phones watching a synthetic actor (walking, waving, finger curls,
+talking) and speaks the real phone protocol, so the whole hub, the dashboard and the Unreal
+plugin can be tried without phones.
+
+```bash
+git clone <this repository> kifive && cd kifive
+python -m venv .venv
+. .venv/bin/activate                      # Windows: .venv\Scripts\activate
+pip install -e "./hub[dev]"
+
+kifive-hub run --mode track               # terminal 1: the hub; open the dashboard URL it prints
+kifive-hub sim --install-gt               # terminal 2: 3 simulated phones, already calibrated
+```
+
+Open `http://localhost:39580/`: the Phones table shows *Sim A/B/C* in `track`, the 3D view shows
+the actor and the face-curve bars move. The hub streams Live Link to `127.0.0.1:39600`; in
+Unreal, add the KiFive source (see `docs/SETUP.md`, section 10) to see the `KiFive` and
+`KiFive_Face` subjects. Without `--mode track` the phones start in `idle`; click **Track** in the
+dashboard header. To try the calibration wizard instead, run `kifive-hub sim` without
+`--install-gt` and follow the *Calibration* card (the simulated phones show a rendered board).
+
+Other things to try:
+
+```bash
+kifive-hub run --mode track --record take1   # record the raw phone data to <data dir>/recordings/take1.kfrec
+kifive-hub replay take1.kfrec --info         # what a recording contains
+kifive-hub replay take1.kfrec --livelink 127.0.0.1:39600   # replay into Unreal
+kifive-hub models fetch                      # download + convert the default model (rtmw-m-256)
+kifive-hub virtual-phone video.mp4 --loop    # a video file (or webcam index) as a phone; needs the model
+kifive-hub export-skeleton                   # KiFive.glb for Unreal's IK Retargeter workflow
+kifive-hub board                             # printable ChArUco board (A1 PNG + PDF)
+kifive-hub config                            # effective configuration
+```
+
+The hub keeps its data (hub.toml, calibration, models, recordings) in `~/.kifive`
+(`--data-dir` or `$KIFIVE_DATA_DIR` to change it); `hub/hub.example.toml` lists every setting.
+
+## Real setup
+
+See **[docs/SETUP.md](docs/SETUP.md)**: choosing and mounting the phones, the router and the
+firewall, installing the hub on Windows, building and installing the Android app, printing the
+board, the calibration wizard, tracking, Unreal (Mannequin, MetaHuman, face curves), VMC, and
+troubleshooting.
+
+## Tests
+
+Each block starts in the repository root.
+
+```bash
+# Hub (Python >= 3.11). The model tests need the mmpose zips, the HTP checks the QNN wheel;
+# without them those tests are skipped.
+cd hub
+python -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/python -m pytest -q
+#   KIFIVE_MODEL_CACHE=<dir with the mmpose zips> enables the model tests
+#   (KIFIVE_TEST_DOWNLOAD=1 downloads them; KIFIVE_TEST_LARGE_MODELS=1 adds the RTMW-l models);
+#   .venv/bin/pip install -e ".[qnn]" enables the HTP compile checks of the quantizer.
+```
+
+```bash
+# Android (JDK 17+, Android SDK platform 37.2 + build-tools 37.0.0 via ANDROID_HOME or local.properties)
+cd android
+./gradlew :core:test :app:assembleDebug     # add --offline when all dependencies are cached
+./gradlew :app:lintDebug
+```
+
+```bash
+# Unreal plugin core (no Unreal needed; g++ or clang, AddressSanitizer + UBSan by default)
+cmake -S unreal/KiFiveLiveLink/Tests -B build/kifive-ue-tests -DCMAKE_CXX_COMPILER=g++
+cmake --build build/kifive-ue-tests -j4
+ctest --test-dir build/kifive-ue-tests --output-on-failure
+# or: make -C unreal/KiFiveLiveLink/Tests test
+```
+
+## Project status
+
+Verified in this repository (Linux, no phones, no Windows, no Unreal):
+
+* **Hub:** the full pytest suite (over 300 tests; some skip without the model zips or the QNN wheel).
+  Integration tests run the real `kifive-hub sim` over UDP and HTTP: 3 phones, sub-centimetre
+  body error against ground truth, 60 Hz fusion with a ~3 ms engine step, the calibration wizard
+  through the HTTP API on rendered ChArUco images, recording and replay. The quick start above
+  was run end to end (Live Link packets received on UDP).
+* **Calibration:** synthetic rendered board views (OpenCV 4.14 and 5.1), offline calibration from
+  JPEG folders, printed-board PDF/PNG geometry.
+* **Models:** `kifive-hub models fetch` (conversion to static shapes, verified against the
+  original models), the a16w8 quantizer (accuracy measured on held-out crops; compiled for HTP
+  v68 and v73 with the x86 QNN tools and run in the QNN HTP host emulation).
+* **Android:** `:core` unit tests on the JVM (golden packets, bit-exact pose2d fixtures, the real
+  RTMW model through desktop ONNX Runtime); `:app` builds and passes lint.
+* **Unreal:** the pure C++ core (KFLL decoding against golden vectors and hub-produced fixtures,
+  fuzzing, retarget math incl. the UE5 Mannequin reference pose) with g++ and clang.
+
+Needs real hardware and has **not** been run:
+
+* The Android app on a phone: Camera2 locking and 60 fps, QNN on the NPU (graph compile, latency,
+  the a16w8 fallback), discovery, uploads, thermal behaviour.
+* The hub on Windows (60 Hz tick pacing, firewall, socket behaviour) and with real phones over
+  Wi-Fi (latency, clock sync, calibration with a printed board).
+* The Unreal plugin: it has not been compiled with Unreal Build Tool or run in the editor;
+  `KiFive.glb` has not been imported into Unreal; MetaHuman / ARKit face setups and VMC
+  receivers are untested.
+
+## License
+
+There is no LICENSE file in this repository (`hub/pyproject.toml` declares `Proprietary`).

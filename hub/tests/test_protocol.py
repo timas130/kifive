@@ -61,6 +61,32 @@ def test_frame_encode_from_raw_fields_matches_golden():
     assert P.encode_frame(pkt) == _bin("kfv1_frame")
 
 
+def test_frame_converted_golden():
+    """FRAME flags bit3 TS_CONVERTED with PERSON and without TS_REALTIME (0x09), u32 max frame_seq,
+    large phone clock, layout 2: decode and re-encode byte-exactly."""
+    data = _bin("kfv1_frame_converted")
+    f = VECTORS["kfv1_frame_converted"]["fields"]
+    assert f["flags"] == P.FLAG_PERSON | P.FLAG_TS_CONVERTED == 0x09
+    pkt = P.decode(data)
+    assert isinstance(pkt, P.FramePacket)
+    assert pkt.flags == 0x09 and pkt.has_person and pkt.ts_converted and not pkt.ts_realtime
+    assert (pkt.device_id, pkt.frame_seq, pkt.capture_ts_ns) == (f["device_id"], f["frame_seq"], f["capture_ts_ns"])
+    assert (pkt.image_w, pkt.image_h, pkt.layout_id) == (f["image_w"], f["image_h"], f["layout_id"])
+    assert pkt.infer_time_ms == pytest.approx(f["infer_time_100us"] / 10.0)
+    assert pkt.person_score == pytest.approx(f["person_score_q"] / 1000.0)
+    assert list(pkt.bbox) == f["bbox"]
+    np.testing.assert_allclose(pkt.kpts, np.array(f["decoded_keypoints"]), rtol=0, atol=1e-6)
+    assert pkt.effective_ts_ns == f["capture_ts_ns"] + f["exposure_ns"] // 2 + f["rolling_skew_ns"] // 2
+    assert P.encode_frame(pkt) == data
+    raw = P.FramePacket(
+        device_id=f["device_id"], frame_seq=f["frame_seq"], capture_ts_ns=f["capture_ts_ns"],
+        exposure_ns=f["exposure_ns"], rolling_skew_ns=f["rolling_skew_ns"], image_w=f["image_w"],
+        image_h=f["image_h"], layout_id=f["layout_id"], infer_time_ms=f["infer_time_100us"] / 10.0,
+        person_score=f["person_score_q"] / 1000.0, bbox=tuple(f["bbox"]), flags=f["flags"],
+        kpts=np.array(f["keypoints"], dtype=np.float64))
+    assert P.encode_frame(raw) == data
+
+
 @pytest.mark.parametrize("name,cls", [("kfv1_sync_ping", P.SyncPing), ("kfv1_sync_pong", P.SyncPong)])
 def test_sync_golden(name, cls):
     data = _bin(name)

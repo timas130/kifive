@@ -330,6 +330,36 @@ def test_bad_time_uncalibrated_and_wrong_layout_phones_are_flagged_and_do_not_ra
     assert ds[good[0]]["uncalibrated"] and not ds[good[0]]["image_size_ok"] and not ds[good[0]]["contributing"]
 
 
+def test_empty_frames_count_as_normal_frames():
+    """A phone that sees nobody still sends a FRAME (PERSON clear, all keypoints zero) for every
+    processed camera frame (Android rate-limits only its detector): those FRAMEs count for the
+    frame rate and latency like any other, are never bad_time, and keep the phone contributing."""
+    cams = H.make_cameras(3, step_deg=90.0)
+    eng = FusionEngine(EngineConfig(), H.make_calibration(cams), layout_id=1)
+    X, kp = _rest_views(cams)
+    ids = [c.device_id for c in cams]
+    empty = ids[2]
+    t0 = 1_000_000_000_000
+    res = None
+    for k in range(180):
+        tc = t0 + k * FRAME_NS
+        for i, did in enumerate(ids[:2]):
+            assert eng.on_frame(_pkt(did, kp[i], k), tc, tc + 30_000_000)
+        pkt = _pkt(empty, np.zeros_like(kp[2]), k)
+        pkt.flags = P.FLAG_TS_REALTIME | P.FLAG_TS_CONVERTED          # no PERSON
+        pkt = P.decode(P.encode_frame(pkt))
+        assert not pkt.has_person and pkt.ts_converted
+        assert eng.on_frame(pkt, tc, tc + 45_000_000)
+        res = eng.step(tc + 60_000_000)
+    d = eng.device_stats()[empty]
+    assert d["frames"] == 180 and d["bad_time"] == 0 and not d["bad_time_recent"] and d["wrong_layout"] == 0
+    assert d["fps"] == pytest.approx(60.0, rel=1e-3) and d["latency_p90_ms"] == pytest.approx(45.0)
+    assert d["contributing"]
+    # its latency sets the delay (p90 45 ms + one frame + 5 ms), and the pose comes from the others
+    assert res is not None and res.delay_ns / 1e6 == pytest.approx(45.0 + 1000.0 / 60.0 + 5.0, abs=1.0)
+    assert np.nanmax(np.linalg.norm(res.joints_w[:23] - X[:23], axis=1)) < 0.01
+
+
 def test_clock_jump_does_not_block_a_phone():
     """The hub PC sleeps (Linux / macOS monotonic clock stops) while the phones' elapsedRealtime
     keeps counting: after wake-up every phone clock is 600 s ahead of the stale clock model. The

@@ -76,6 +76,53 @@
       ]
     }
   },
+  "kfv1_frame_converted": {
+    "file": "kfv1_frame_converted.bin",
+    "size": 66,
+    "fields": {
+      "flags": 9,
+      "device_id": "00000000000000c3",
+      "frame_seq": 4294967295,
+      "capture_ts_ns": 7012345678901234,
+      "exposure_ns": 8333333,
+      "rolling_skew_ns": 9999999,
+      "image_w": 1920,
+      "image_h": 1080,
+      "layout_id": 2,
+      "infer_time_100us": 65535,
+      "person_score_q": 1000,
+      "bbox": [
+        -5,
+        0,
+        1919,
+        1079
+      ],
+      "keypoints": [
+        [
+          0.0625,
+          1079.9375,
+          1.0
+        ],
+        [
+          960.0,
+          540.0,
+          0.0039
+        ]
+      ],
+      "decoded_keypoints": [
+        [
+          0.125,
+          1080.0,
+          1.0
+        ],
+        [
+          960.0,
+          540.0,
+          0.00392156862745098
+        ]
+      ]
+    }
+  },
   "kfv1_sync_ping": {
     "file": "kfv1_sync_ping.bin",
     "size": 20,

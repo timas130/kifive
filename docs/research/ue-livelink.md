@@ -265,6 +265,7 @@ if (MF.IsModularFeatureAvailable(ILiveLinkClient::ModularFeatureName))
 - `ILiveLinkClient::ModularFeatureName` is defined as `static FName ModularFeatureName;`, with value `"ModularFeature_LiveLinkClient"`. **[V: 5.6 `LiveLinkInterface/Private/LiveLinkModule.cpp` L8]**
 - The feature is registered only when the **LiveLink plugin** (module `LiveLink`) is loaded. **[V]**
 - `ULiveLinkBlueprintLibrary` has **no** "create/add source" function. If you want Blueprint creation, expose your own `UFUNCTION(BlueprintCallable)` that does the above and returns an `FLiveLinkSourceHandle`. **[V: 5.6 `LiveLink/Public/LiveLinkBlueprintLibrary.h`]** The library does have `IsSourceStillValid(FLiveLinkSourceHandle&)` and `RemoveSource(FLiveLinkSourceHandle&)`.
+- Sources live until they are removed (the client is shut down only at engine pre-exit), so a BlueprintCallable add-source helper called from BeginPlay must return an already existing source for the same endpoint, or it adds one more source on every PIE run / level load. **[V: 5.5/5.6 LiveLinkClient.cpp]**
 
 ### 3.2 `ILiveLinkClient` push API
 
@@ -278,7 +279,11 @@ virtual void PushSubjectStaticData_AnyThread(const FLiveLinkSubjectKey& SubjectK
 virtual void PushSubjectFrameData_AnyThread(const FLiveLinkSubjectKey& SubjectKey, FLiveLinkFrameDataStruct&& FrameData) = 0;
 virtual void RemoveSubject_AnyThread(const FLiveLinkSubjectKey& SubjectName) = 0;          // marks subject pending-kill
 virtual void ClearSubjectsFrames_AnyThread(const FLiveLinkSubjectKey& SubjectKey) = 0;     // also (FLiveLinkSubjectName SubjectName) overload
+virtual bool HasSourceBeenAdded(TSharedPtr<ILiveLinkSource> Source) const = 0;   // false once the source is pending kill
+virtual TArray<FGuid> GetSources(bool bEvenIfPendingKill = false) const = 0;
 ```
+
+- `FLiveLinkClient::HasSourceBeenAdded` returns `!bPendingKill` for a source it holds (it compares `TSharedPtr` object pointers). `AddSource` only rejects the identical pointer, never a second source with the same endpoint. **[V: interface 5.5, 5.6, 5.7, 5.8 ILiveLinkClient.h; implementation 5.5/5.6/5.8 LiveLinkClient.cpp]** `ILiveLinkClient` exposes no way to get a source's `TSharedPtr` from its GUID: a plugin that wants to hand out handles to existing sources must keep its own (weak) list. `ULiveLinkBlueprintLibrary::RemoveSource(Handle)` only marks the source pending kill and does not reset the handle. **[V: 5.5/5.6/5.8 LiveLinkBlueprintLibrary.cpp]**
 
 Version differences:
 - 5.5: `ILiveLinkClient` derives from `ILiveLinkClient_Base_DEPRECATED`. That base was removed in 5.6, and 5.6 switched to `#define UE_API LIVELINKINTERFACE_API`.
@@ -1370,6 +1375,7 @@ Plugin rules:
 12. Default EngineTime evaluation adds about 1.5 source-frame intervals of delay (smooth offset), plus any EngineTimeOffset. **[V]**
 13. Hidden source meshes need `AlwaysTickPoseAndRefreshBones` for Retarget Pose From Mesh. **[U]**
 14. `IsSourceStillValid()==false` does not remove the source. It only affects UI and BP status. **[V]**
+15. Live Link sources survive PIE sessions and level loads. A Blueprint "add source" node used in BeginPlay must reuse the existing source for its endpoint (`HasSourceBeenAdded` + the plugin's own weak list of its sources). **[V]**
 
 ## 12. Not verified / open items
 
@@ -1377,6 +1383,7 @@ Plugin rules:
 - Exact 5.7 **plugin** sources (LiveLink plugin, IKRig, FreeD). These were checked in 5.6 and in a 5.8 mirror. The runtime modules **were** checked in 5.7.
 - Whether Retarget Pose From Mesh or component attachment adds a tick prerequisite automatically.
 - Automatic MorphTarget curve-flag setup for same-named curves on import (UE 5.3+ curve metadata).
-- Slate snippet compile details (§8) and the `-Woverloaded-virtual` behaviour with the 5.8 `CreateSource` overload.
+- The `-Woverloaded-virtual` behaviour with the 5.8 `CreateSource` overload. (The Slate arguments used by the kifive panel — SNumericEntryBox AllowSpin/MinValue/MaxValue/Value/OnValueChanged/OnValueCommitted, SEditableTextBox Text/OnTextChanged/OnTextCommitted, STextBlock AutoWrapText, SButton, SBox MinDesiredWidth — were checked in the 5.5 and 5.7 headers.)
+- Verified since: UHT exports the generated constructors/destructor of MinimalAPI classes with the module API macro, so `ULiveLinkRemapAsset` / `ULiveLinkSourceSettings` / `ULiveLinkSourceFactory` can be subclassed from other modules. **[V: 5.5/5.6 UhtHeaderCodeGeneratorHFile.cs]** `FInternetAddr::ToString(bool bAppendPort)` is in `Sockets/Public/IPAddress.h`. **[V: 5.5, 5.7]**
 - Windows `SO_REUSEADDR` port-sharing behaviour with `AsReusable()`.
 - Quality of auto-retarget poses for MetaHuman, and whether Epic ships a ready Manny→MetaHuman RTG in a given version.

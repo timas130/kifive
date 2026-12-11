@@ -1,0 +1,697 @@
+# kifive setup guide
+
+This guide takes you from a box of phones to an animated character in Unreal Engine. It assumes
+3 or more Snapdragon Android phones, a Windows PC with Unreal Engine 5.5 or newer (the hub runs on
+the same PC), and a Wi-Fi router. Linux and macOS notes are given where the steps differ.
+
+Contents:
+1. [Hardware](#1-hardware)
+2. [Network](#2-network)
+3. [Install the hub](#3-install-the-hub)
+4. [Models](#4-models)
+5. [The Android app](#5-the-android-app)
+6. [Mount and connect the phones](#6-mount-and-connect-the-phones)
+7. [Print the calibration board](#7-print-the-calibration-board)
+8. [Calibrate](#8-calibrate)
+9. [Track, record, replay](#9-track-record-replay)
+10. [Unreal Engine](#10-unreal-engine)
+11. [VMC output for VRM tools](#11-vmc-output-for-vrm-tools)
+12. [Troubleshooting](#12-troubleshooting)
+
+The technical contract behind every step is `docs/SPEC.md`.
+
+## 1. Hardware
+
+### Phones
+
+* **3 phones minimum, 4 or more is better.** With 3 phones a joint that one phone cannot see
+  (occluded by the body) is triangulated from the remaining two, and left/right mix-ups can only be
+  repaired with 3 or more phones seeing the person. Every extra phone makes the pose steadier.
+* **Snapdragon SoC, Android 12 or newer.** The keypoint model runs on the Hexagon NPU through
+  Qualcomm's QNN backend:
+
+  | SoC (examples) | NPU (HTP) | Model to serve |
+  |---|---|---|
+  | Snapdragon 8 Gen 1 / 8+ Gen 1 | v69 | `rtmw-m-256` (fp32 runs as fp16 on the NPU) |
+  | Snapdragon 8 Gen 2, 8s Gen 3, 7+ Gen 3 | v73 | `rtmw-m-256` |
+  | Snapdragon 8 Gen 3 | v75 | `rtmw-m-256` (or `rtmw-l-*` for more detail) |
+  | Snapdragon 8 Elite and newer | v79+ | `rtmw-m-256` (or `rtmw-l-*`) |
+  | Snapdragon 888, 778G (v68), 7 Gen 4 | no fp16 on the NPU | also make the quantized variant: `kifive-hub models quantize rtmw-m-256` (section 4) |
+
+  The app picks the quantized `-a16w8` variant by itself on the SoCs that need it, as long as the
+  hub has it. Non-Snapdragon phones (or a failed NPU setup) fall back to the CPU, which is several
+  times slower.
+* The phones do not need to be the same model. The hub sends every phone its camera settings
+  (default 1280x720 at 60 fps, per-phone overrides possible); prefer phones whose main camera
+  does 60 fps at that size.
+
+### Mounts
+
+* One tripod, light stand or wall/ceiling mount per phone, with a phone clamp that does **not
+  move once tightened**. Every millimetre a phone moves after calibration shows up as error;
+  a moved phone must be re-calibrated (section 8.7).
+* Place **3 phones about 120 degrees apart** around the capture area (4 phones: about 90 degrees
+  apart, e.g. at the corners), **2.5 to 3.5 m from the centre**, **above head height (about
+  2.0 to 2.4 m)** and **angled down** so that the actor's whole body, from the feet to above the
+  raised hands, is in view everywhere in the capture area. The simulator uses 3 m and 2.3 m, aimed
+  at 1 m above the centre.
+* Portrait orientation fits a standing person better (more pixels along the body); landscape covers
+  a wider area. The app detects the orientation from gravity (`upright rotation`), so either works.
+* Use the main (1x) back camera. Do not zoom.
+* Make sure at least one phone sees the actor's face from the front: the face curves are weighted
+  by how frontal each phone's view is.
+
+### Light
+
+* Bright, even, **flicker-free** light. The app locks exposure at no more than 1/250 s to avoid
+  motion blur (it raises the ISO instead), so a dim room gives noisy images. Cheap LED or
+  fluorescent lights flicker at 100/120 Hz and can show as bands at short exposures; prefer
+  flicker-free LED panels or diffuse daylight.
+* No direct sunlight on the phones (heat) and no strong back light behind the actor.
+* Plain clothes that contrast with the background work best; avoid very loose clothing.
+
+### Power and heat
+
+* Keep every phone **on a charger** during a session (long USB cables or a power strip near each
+  mount); running the camera and the NPU at 60 fps drains the battery quickly.
+* Phones get hot. The app shows the Android thermal status (`thermal ...` in its status panel; the
+  dashboard's *Thermal* column turns amber at `moderate` and red from `severe`). From `moderate` on
+  the app runs the person detector less often on an empty scene and the model at most ~15 fps
+  outside Track mode, and shows *"phone is hot (...): detector and preview keypoints slowed
+  down; use Screen off, a fan or 30 fps"*. Then: tap **Screen off** in the app (black screen,
+  minimum backlight), put a small fan on the phone, remove the case, keep it out of the sun, or
+  run at 30 fps (section 9.4).
+
+### Network hardware
+
+* A **dedicated 5 GHz or 6 GHz Wi-Fi router** used only for the capture rig. Each phone sends about
+  60 small packets per second; what hurts is latency and loss on a busy or 2.4 GHz network.
+* Connect the PC to the router **by Ethernet** if you can.
+* **No internet connection is needed** during capture. The PC needs internet once to download the
+  models (section 4); the phones get the model from the hub.
+
+### PC
+
+* Windows 10/11 (or Linux/macOS) with Python 3.11 or newer. The hub's fusion step took about
+  3 ms per frame for 3 phones on a 2.3 GHz server CPU core, so the PC that runs Unreal can also run
+  the hub.
+
+## 2. Network
+
+1. Set up the router with its own network name (SSID) on 5 GHz or 6 GHz. Turn off **client / AP
+   isolation** and do not use a "guest" network: the phones and the PC must reach each other and
+   receive broadcasts.
+2. Connect the PC (Ethernet preferred) and all phones to it.
+3. Mobile data can stay on: the app binds hub traffic to the Wi-Fi network the hub is on, so a
+   router without internet works.
+4. On Windows, make the network **Private** (Settings > Network & Internet > the connection >
+   *Network profile type: Private*) or add the firewall rules in section 3.2 for both profiles.
+
+Ports used (all configurable in `hub.toml`):
+
+| Port | Protocol | Direction | Purpose |
+|---|---|---|---|
+| 39500 | UDP | phones <-> hub (inbound on the PC) | phone protocol: hello/status/config, keypoint frames, clock sync |
+| 39501 | UDP broadcast | hub -> network (outbound) | discovery beacon, once per second |
+| 39580 | TCP (HTTP) | phones and browser -> hub (inbound on the PC) | dashboard, calibration JPEG uploads, model downloads |
+| 39600 | UDP | hub -> Unreal (inbound on the Unreal PC) | Live Link stream (default target 127.0.0.1) |
+| 39539 | UDP | hub -> VMC receiver | VMC/OSC output (optional, off by default) |
+
+## 3. Install the hub
+
+### 3.1 Windows
+
+1. Install **Python 3.12 or 3.13** (3.11 is the minimum) from python.org; tick *Add python.exe to
+   PATH* (the `py` launcher is installed too).
+2. Get the kifive repository (git clone or a zip) to e.g. `C:\kifive`.
+3. In PowerShell:
+
+   ```powershell
+   cd C:\kifive
+   py -3.13 -m venv .venv
+   .\.venv\Scripts\Activate.ps1          # if scripts are blocked: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+   python -m pip install --upgrade pip
+   pip install -e .\hub
+   kifive-hub --version
+   ```
+
+   `pip install -e .\hub` installs everything the hub needs, including ONNX Runtime (>= 1.30) for
+   `kifive-hub models`. Optional extras: `pip install -e ".\hub[dev]"` (test tools) and
+   `pip install -e ".\hub[qnn]"` (onnxruntime-qnn, for `kifive-hub models quantize --htp-check`).
+   Without activating the venv you can call `C:\kifive\.venv\Scripts\kifive-hub.exe` directly.
+4. Start the hub once to see that it works:
+
+   ```powershell
+   kifive-hub run
+   ```
+
+   It prints the dashboard URL, e.g. `dashboard: http://192.168.50.10:39580/`. Open it in a browser
+   on the PC (or on a tablet on the same network). Stop the hub with Ctrl+C.
+
+   The hub paces its 60 Hz output with a dedicated thread on Windows and asks Windows for 1 ms
+   timer resolution (`timeBeginPeriod(1)`) while it runs; nothing to configure.
+
+### 3.2 Windows firewall
+
+The first time `python.exe` opens a port, Windows Defender may ask whether to allow it. Allow it on
+**Private** networks (and Public if your capture network is Public). If you clicked *Cancel*,
+Windows created a *block* rule for python.exe, which wins over allow rules: delete it in
+*Windows Defender Firewall with Advanced Security* (`wf.msc`) > *Inbound Rules* (rules named
+`python.exe` with a red block icon).
+
+Add explicit rules in an **administrator** PowerShell:
+
+```powershell
+# phones -> hub
+New-NetFirewallRule -DisplayName "kifive hub UDP 39500" -Direction Inbound -Protocol UDP -LocalPort 39500 -Action Allow -Profile Private,Public
+New-NetFirewallRule -DisplayName "kifive hub HTTP 39580" -Direction Inbound -Protocol TCP -LocalPort 39580 -Action Allow -Profile Private,Public
+# discovery beacon (outbound is allowed by default; only needed if outbound traffic is blocked)
+New-NetFirewallRule -DisplayName "kifive beacon UDP 39501" -Direction Outbound -Protocol UDP -RemotePort 39501 -Action Allow -Profile Private,Public
+# Unreal's Live Link port: needed on the Unreal PC when the hub runs on another machine
+# (hub and Unreal on the same PC talk over 127.0.0.1)
+New-NetFirewallRule -DisplayName "kifive Live Link UDP 39600" -Direction Inbound -Protocol UDP -LocalPort 39600 -Action Allow -Profile Private,Public
+```
+
+Or make the capture network Private instead of opening ports on Public networks:
+
+```powershell
+Get-NetConnectionProfile
+Set-NetConnectionProfile -InterfaceAlias "Wi-Fi" -NetworkCategory Private   # use your interface's alias
+```
+
+### 3.3 Linux and macOS
+
+```bash
+cd kifive
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e ./hub
+kifive-hub run
+```
+
+* Linux with `ufw`: `sudo ufw allow 39500/udp` and `sudo ufw allow 39580/tcp`.
+* macOS: allow incoming connections for Python when the system asks (System Settings > Network >
+  Firewall).
+* If Unreal runs on another PC, set the Live Link target to that PC (section 10.3) and open UDP
+  39600 there.
+
+### 3.4 Data directory and configuration
+
+The hub keeps everything in its data directory: `%USERPROFILE%\.kifive` on Windows, `~/.kifive`
+elsewhere (change it with `kifive-hub --data-dir DIR ...` or `$KIFIVE_DATA_DIR`):
+
+| Path | Content |
+|---|---|
+| `hub.toml` | configuration (optional; copy `hub\hub.example.toml`, which lists every key with its default) |
+| `calibration.json`, `calibration_backups\` | the calibration in use and earlier versions |
+| `models\<id>\` | models served to the phones; `model-cache\` holds the downloaded zips |
+| `recordings\` | `.kfrec` recordings |
+| `snapshots\<device_id>\` | full-size snapshots taken with the dashboard's *Snap* button |
+| `calib_frames\` | saved calibration uploads (only with `calibration.record_frames = true`) |
+| `dashboard.json` | settings changed in the dashboard (outputs, delay, filter, proportions, phone names); they override `hub.toml`, delete the file to go back |
+
+`kifive-hub config` prints the effective configuration. Settings you may want in `hub.toml`:
+
+```toml
+[hub]
+name = "studio-pc"          # shown on the phones
+
+[phones]                    # sent to every phone
+width = 1280
+height = 720
+fps = 60
+model_id = "rtmw-m-256"
+
+# per-phone override (device id from the dashboard / the phone's Settings)
+# [phones.overrides."9f3c2a1b7d4e5f60"]
+# name = "Front"
+
+[outputs.livelink]
+host = "127.0.0.1"          # the PC running Unreal
+
+[calibration.board]         # the measured board, section 7
+square_m = 0.110
+marker_m = 0.082
+```
+
+## 4. Models
+
+The phones download their model from the hub, so the hub must have it first. On the PC, with
+internet:
+
+```powershell
+kifive-hub models fetch          # the default model rtmw-m-256 + the person detector
+kifive-hub models list           # catalogue and local models
+```
+
+| Model id | Keypoints | Model input | Download | Notes |
+|---|---|---|---|---|
+| `rtmw-m-256` (default) | 133: body, feet, face, hands | 192x256 | 120 MB + 19 MB detector | about 150 MB in `models\` (plus the zips in `model-cache\`) |
+| `rtmw-l-256` | 133 | 192x256 | 213 MB | larger, more accurate, slower |
+| `rtmw-l-384` | 133 | 288x384 | 213 MB | higher-resolution crop: more face and finger detail, slowest |
+| `rtmpose-m-halpe26` | 26: body + feet only | 192x256 | 52 MB | no face, no fingers; needs `hub.layout_id = 2` |
+
+`kifive-hub models fetch --all` fetches every model. The models come from
+download.openmmlab.com; the zips are kept in `<data dir>\model-cache` (or `$KIFIVE_MODEL_CACHE`), so
+copying that folder to an offline PC and running `models fetch` there works too.
+
+All phones must use a model with the hub's keypoint layout (`hub.layout_id`: 1 = the RTMW models,
+2 = Halpe-26). The hub refuses other models in `hub.toml` and warns about phones that send another
+layout.
+
+**Older NPUs (Snapdragon 888 / 778G / 7 Gen 4):** make the quantized variant once:
+
+```powershell
+kifive-hub models quantize rtmw-m-256                    # -> rtmw-m-256-a16w8 (about 1-2 minutes)
+kifive-hub models quantize rtmw-m-256 --images D:\photos  # better: calibrate on your own photos of people
+```
+
+With `--images` the quantizer uses photos of people from your capture setup (phone snapshots from
+the dashboard's *Snap* button, `<data dir>\snapshots`, work well) instead of the demo images in the
+model zips. It reports the accuracy against the fp32 model (typically about 0.2 px median for
+RTMW-m). The variant is smaller and slightly faster on every phone; with the phone setting
+*Quantized (a16w8) variant: Auto (when the NPU needs it)* (the default) only the phones that need it
+use it. The Halpe-26 variant is less accurate (about 2 px) and only meant for v68 phones.
+
+## 5. The Android app
+
+### 5.1 Build and install
+
+You need the Android SDK (platform 37.2, build-tools 37.0.0) and JDK 17 or newer; Android Studio
+brings a JDK, and its SDK Manager installs the SDK packages. Either open the `android` folder in a current Android Studio and run the `app`
+configuration, or build on the command line:
+
+```powershell
+cd C:\kifive\android
+.\gradlew.bat :app:assembleDebug        # Linux/macOS: ./gradlew :app:assembleDebug
+```
+
+(Point Gradle at the SDK with `ANDROID_HOME` or a `local.properties` file containing
+`sdk.dir=...`.) The APK is `app\build\outputs\apk\debug\app-debug.apk` (about 130 MB, arm64).
+
+On each phone enable *Developer options* (Settings > About phone > tap *Build number* 7 times) and
+*USB debugging*, connect it by USB and install:
+
+```powershell
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+```
+
+### 5.2 Permissions
+
+Start **kifive capture**. It asks for:
+
+* **Camera** ("Allow camera").
+* On Android 17 (API 37) also **local network access** (`ACCESS_LOCAL_NETWORK`), requested
+  together with the camera. If it was denied the app shows *"Local network access denied: the hub
+  cannot be reached."* with an **Allow** button.
+
+Keep the app in the foreground while capturing; the screen stays on (use **Screen off** to black
+it out; tap to wake).
+
+### 5.3 Connect to the hub
+
+With the hub running, the phone hears the hub's beacon and connects by itself (to the hub it used
+last, or to the only hub it sees; Settings > *Connect automatically*). The status panel shows
+`hub <name>` and the mode the hub requested (`IDLE` at first). Otherwise:
+
+* Tap **Connect**: the dialog *Connect to a hub* lists the hubs found on the network; tap one, or
+  type the PC's address in *Hub address (host[:port])* (port = UDP port, default 39500).
+* Or Settings > *Hub* > *Manual hub address host[:port]*.
+
+If the hub's PC gets a new address later, the phone follows the hub's beacon within about 5-10 s.
+The phone appears in the dashboard's **Phones** table. Rename it there (*Rename*) or in the app's
+Settings (*Phone name*), e.g. "Front left"; *Identify* flashes the phone's screen and torch for 2 s
+so you can tell the phones apart.
+
+### 5.4 Settings
+
+The hub decides the mode, the camera resolution and frame rate and the model (from `hub.toml`);
+the phone follows. The app's Settings hold the rest:
+
+| Setting | Default | Notes |
+|---|---|---|
+| Camera > Upright rotation | Auto (90°) | rotation that makes the person upright in the model crop; *Auto continuous* or fixed 0/90/180/270 for unusual mounts |
+| Camera > Exposure | Auto, then lock | exposure converges and locks; longer than the maximum (1/250 s) becomes a manual exposure with higher ISO. *Continuous auto* is for testing only. |
+| Camera > Focus once and lock on start | on | the focus lock is remembered across restarts |
+| Model > Pose model | from the hub | *Refresh lists*, *Reload model* |
+| Model > Backend | Auto | Auto = NPU (QNN HTP) with CPU fallback; *QNN HTP* (no fallback, shows the error); *CPU* |
+| Model > Quantized (a16w8) variant | Auto (when the NPU needs it) | *Always* / *Never* |
+| Model > Performance mode (HTP) | sustained_high_performance | *balanced* runs cooler |
+| Model > Detector interval (frames) | 30 | how often the person detector re-checks the tracked box |
+| Model > Run the model outside track mode | on | keypoints in the hub's Preview mode and on the phone's own preview |
+
+### 5.5 The model on the phone
+
+When the hub names a model the phone does not have, the phone downloads it from the hub (progress
+in the status panel; sha256-checked). The first start on the NPU compiles the model for the phone's
+NPU, which can take tens of seconds ("creating session"); the compiled model is cached, so later
+starts are fast. The status panel then shows `model rtmw-m-256 [qnn-htp]`. `[cpu]` with a line
+*"CPU fallback: ..."* means the NPU could not be used (section 12).
+
+## 6. Mount and connect the phones
+
+1. Mount the phones as in section 1 and plug in the chargers.
+2. Start the hub (`kifive-hub run`) and the app on every phone; check that all phones are listed
+   and online in the dashboard.
+3. Click **Preview** in the dashboard header: the *Camera previews* card shows each phone's image
+   (tick *upright* to rotate them upright) with the 2D keypoints. Adjust each mount until the
+   whole capture area is in view.
+4. **Lock focus** on every phone at the capture distance: tap the preview on the phone where the
+   actor will stand (the app focuses there once and locks), or use **Lock focus**; the dashboard's
+   *AF* button per phone does the same. The status line shows `focus locked`. Do not change the
+   focus after calibrating: focus changes the lens geometry.
+5. Exposure locks by itself (`exp locked` or `exp manual`). After changing the light, unlock and
+   lock it again (*Unlock exposure* / *Lock exposure*, or the dashboard's *AE* button).
+
+## 7. Print the calibration board
+
+The calibration uses a ChArUco board (chessboard with markers). Generate it on the hub:
+
+```powershell
+kifive-hub board                  # A1 (default): 7 x 5 squares of 110 mm, 82 mm markers
+kifive-hub board --paper A2       # presets: A0 160/120 mm, A1 110/82, A2 80/60, A3 55/41, A4 35/26
+```
+
+It writes `kifive_charuco_A1_7x5_110mm.png` and `.pdf` (`--out PREFIX` to choose the name) and
+prints the matching `hub.toml` lines. A1 is right for phones 2.5-3.5 m away (the detector needs about
+30 px per square); the smaller presets are for close-range rigs.
+
+1. Print the PDF at **100 % / actual size** (no "fit to page") on matte paper. Check the printed
+   100 mm scale bar with a ruler.
+2. Glue it **flat** onto a rigid panel (foam board, aluminium composite, plywood). A bent or wavy
+   board ruins the calibration.
+3. **Measure** a square and a marker with calipers (over several squares, divided by their
+   number) and put the measured sizes into `hub.toml`, then restart the hub:
+
+   ```toml
+   [calibration.board]
+   cols = 7
+   rows = 5
+   square_m = 0.1098      # measured
+   marker_m = 0.0818      # measured
+   dictionary = "DICT_4X4_50"
+   ```
+
+   The dashboard's *Calibration* card shows the board it expects.
+
+## 8. Calibrate
+
+Calibration finds each phone's lens parameters (intrinsics), the phones' positions and directions
+(extrinsics) and the floor. It is done in the dashboard's **Calibration** card. Pressing *Start
+capture* in a step switches all phones to **Calibrate** mode: they upload full-size JPEGs, all
+phones at the same instants (synchronised to the hub clock, one image per 250 ms slot), and the
+dashboard shows the detected board corners on the previews.
+
+Before you start: focus locked on every phone (section 6), resolution final, the measured board in
+`hub.toml`.
+
+### 8.1 Step 1: Intrinsics (each phone)
+
+1. Press **Start capture** in *1 · Intrinsics*.
+2. Go to each phone in turn and hold the board in front of it, about 1-1.5 m away (close enough to
+   fill a good part of the image, far enough to stay sharp with the locked focus). Move it slowly
+   over the whole image, **including the corners and edges**, and tilt it 30-50 degrees in different
+   directions. Hold each pose still for a moment.
+3. The table below the steps shows per phone the received/detected frames, the selected *Views*
+   (target 25) and a *Coverage* grid. Continue until each phone has its views and good coverage.
+   You can do this before raising the stands, as long as the focus is already locked at the
+   capture distance.
+4. Press **Compute** (all phones) or the *Compute* button in a phone's row. Check *Intrinsics RMS*.
+
+### 8.2 Step 2: Extrinsics (all phones together)
+
+1. Press **Start capture** in *2 · Extrinsics*.
+2. Walk through the capture area with the board and **hold it still for about 1 s** at many places
+   (20-40 holds), each seen by **two or more phones**. Cover the whole volume: low, middle and high,
+   near every phone, tilted towards different pairs of phones, and in the middle where the actor
+   will be. Every phone must be connected to the others through shared views.
+3. The line below the step counts the synchronised board views. Press **Compute**. Phones without
+   intrinsics are calibrated from their selected views first.
+4. Check *Extrinsics RMS* per phone. The result is applied at once (the 3D view shows the camera
+   frusta), in a provisional world (one phone level at 1.5 m) until the floor is set.
+
+If a calibration was already in use and the new one would drop phones of it or replace its floor,
+the dashboard shows the changes (dropped / moved / carried over / added) and waits for **Apply**
+(or *Discard*).
+
+### 8.3 Step 3: Floor
+
+* **From the board** (recommended): press **Start capture** in *3 · Floor*, lay the board **flat on
+  the floor, printed side up**, where as many phones as possible see it (the board's corner becomes
+  the world origin), step away and press **Set from board**. If the board was moved during the
+  capture, the latest placement is used; *Reset* clears the floor frames.
+* **From the feet**: switch to **Track**, let the actor walk around the whole area and press
+  **Floor from feet** (records 10 s; *Cancel* stops it). The floor plane is fitted to the ankle and
+  heel positions.
+* Optional, in Track mode with the actor moving for 30 s: **Refine (30 s)** refines the camera poses
+  from the body keypoints, keeping the board's scale.
+
+### 8.4 Step 4: Save
+
+Press **Save & use**. The calibration is written to `calibration.json` in the data directory (the
+previous one is kept in `calibration_backups`) and used from then on, also after a restart. *Save
+& use* is disabled while recomputed intrinsics are not in the extrinsics yet (compute the extrinsics
+again). *Stop capture* makes the wizard ignore further uploads; *Revert* reloads `calibration.json`;
+*Download* saves a copy. Then click **Track** in the header (the phones stay in Calibrate mode
+until you change the mode).
+
+### 8.5 What good numbers look like
+
+| Value | Good | Investigate |
+|---|---|---|
+| Intrinsics RMS | about 0.2-0.5 px | above 1 px: motion blur, a board that is not flat, the board not sharp (focus), too few views in the corners |
+| Extrinsics RMS | below about 0.5-1 px | above 1-2 px: a phone moved or wobbled during capture, the board moved during a hold, wrong board size in `hub.toml` |
+| fx | similar for phones of the same model | very different values for identical phones: redo that phone's intrinsics |
+
+After calibrating, walk around in Track mode: the 3D view should show a stable skeleton standing on
+the floor grid, inside the camera frusta, and the 2D keypoints in every phone's preview should sit on
+the body.
+
+### 8.6 Phones that are not calibrated
+
+A phone that is not in the calibration (*not calibrated*) or whose resolution changed (*needs
+calibration (resolution changed)*) is shown in the Phones table and is not used for the pose until
+it is calibrated.
+
+### 8.7 Re-calibrating a moved phone
+
+If a phone was bumped or moved (focus and resolution unchanged):
+
+1. *2 · Extrinsics* > **Start capture**, show the board (held still, ~1 s each) to that phone
+   **together with at least two phones that did not move**, at several places.
+2. **Compute**. The hub keeps the world (and floor) through the unmoved phones, reports the bumped
+   phone as *moved* and the others as carried over. Check the RMS, then **Save & use**.
+
+If the focus or the resolution of a phone changed, redo its intrinsics first (*1 · Intrinsics* >
+*Start capture*, board views for that phone, then *Compute* in its row), then the extrinsics as
+above (that phone plus at least two unmoved phones is enough). *Save & use* stays disabled until
+the extrinsics are computed again.
+
+### 8.8 Offline calibration
+
+To keep the calibration images for later, set in `hub.toml`:
+
+```toml
+[calibration]
+record_frames = true
+```
+
+Every calibration upload is then saved under `<data dir>\calib_frames\<YYYYmmdd-HHMMSS>\` (a new
+folder each time the hub starts, or a calibration is loaded or reverted), in sub-folders `intrinsics`, `extrinsics` and `floor`
+per phone. Re-run the calibration from such a folder at any time (also on another PC):
+
+```powershell
+kifive-hub calibrate --frames "$env:USERPROFILE\.kifive\calib_frames\20261211-101500" --out "$env:USERPROFILE\.kifive\calibration.json"
+```
+
+Then restart the hub or press *Revert* in the dashboard to load the new `calibration.json`.
+`kifive-hub calibrate --help` lists more options (`--ref` reference phone, `--initial` to take the
+intrinsics from an existing calibration, `--no-floor`, `--report`).
+
+## 9. Track, record, replay
+
+### 9.1 Modes
+
+The dashboard header sets the mode of all phones:
+
+| Mode | Phones send | Use |
+|---|---|---|
+| **Idle** | nothing | phones standing by |
+| **Preview** | preview images every 500 ms, and keypoints whenever their model runs | framing; the pose is already fused and streamed |
+| **Track** | keypoints at the full frame rate | capture |
+| **Calibrate** | full-size images for the calibration wizard | calibration |
+
+`kifive-hub run --mode track` starts the hub in Track mode.
+
+### 9.2 The actor
+
+* **Proportions** (Engine card): *standard (Manny)* streams the UE5 Mannequin's bone lengths and
+  scales the root motion to them (best for driving Manny or MetaHuman-sized characters); *actor*
+  streams the actor's own bone lengths. The actor's proportions are measured automatically over the
+  first 300 good frames; for a clean measurement have the actor stand in an **A- or T-pose** and
+  press **Capture** (3 s).
+* **Neutral face**: have the actor keep a relaxed face and press **Neutral face** (1 s). Without
+  it the hub learns the neutral face over time.
+* **Reset tracking** forgets filters, proportions and face ranges (e.g. for a new actor).
+* Body, fingers and face come from the same whole-body model. Fingers and face are small in the
+  model's crop (a whole face is only about 25 px tall in a 192x256 input), so they are coarser than
+  the body;
+  `rtmw-l-384` gives more detail on fast phones.
+
+### 9.3 Delay and filter
+
+* **Delay** (Engine card): the hub waits a short time before fusing so that every phone's frame for
+  that moment has arrived. *adaptive* (default) sets it to the slowest contributing phone's p90
+  latency + one frame interval + 5 ms, within 15-150 ms (the Engine card shows the current value).
+  Untick *adaptive* to set a fixed delay with the slider: lower = less latency but more phones fall
+  back to holding their last frame (jitter); higher = smoother.
+* **Filter strength** (x0.25 ... x4, default x1): higher is smoother with more lag, lower is more
+  responsive with more jitter.
+
+These settings are remembered (`dashboard.json`).
+
+### 9.4 Frame rate and resolution
+
+The default is 1280x720 at 60 fps. Set `fps = 30` in `[phones]` of `hub.toml` for hot phones or a
+congested network (more latency, less load). After changing the resolution, calibrate again.
+
+### 9.5 Recording and replay
+
+* Click **Record** in the dashboard header (or start the hub with `kifive-hub run --record [NAME]`).
+  The hub records the raw phone data (not the solved pose) to `<data dir>\recordings\<name>.kfrec`,
+  together with the calibration and the dashboard settings. Click again to stop. The *Recordings*
+  card lists the files.
+* Replay a take through the fusion again, e.g. with another calibration or into Unreal:
+
+  ```powershell
+  kifive-hub replay take1.kfrec --info                          # what it contains
+  kifive-hub replay take1.kfrec --livelink 127.0.0.1:39600      # stream to Unreal in real time
+  kifive-hub replay take1.kfrec --max-speed --out take1.npz     # solved poses to a file
+  kifive-hub replay take1.kfrec --calibration other.json --speed 0.5
+  ```
+
+  Stop a running hub (or disable its Live Link output) while replaying into Unreal, otherwise
+  both stream to the same subject.
+
+## 10. Unreal Engine
+
+### 10.1 Install the plugin
+
+1. Copy `unreal\KiFiveLiveLink` into your project as `<YourProject>\Plugins\KiFiveLiveLink\`.
+2. The project needs to build C++ (Visual Studio 2022 with the *Game development with C++*
+   workload). Open the `.uproject`; Unreal offers to build the plugin's modules. (A Blueprint-only
+   project: add any C++ class once, or build from the IDE in *Development Editor*.)
+3. Check *Edit > Plugins > Animation > KiFive Live Link* is enabled (it is by default; it also
+   enables Epic's Live Link plugin) and restart the editor if asked.
+
+### 10.2 Add the source
+
+1. Start the hub (it sends Live Link to `127.0.0.1:39600` by default).
+2. In Unreal: **Window > Virtual Production > Live Link** (or *Window > Live Link*), **+ Source >
+   KiFive**, keep port `39600` and bind address `0.0.0.0`, press **Add**.
+3. The subjects **KiFive** (64 bones + curves) and **KiFive_Face** (face curves only) appear within
+   a second; the source status shows e.g. `Receiving 60 Hz (2 subjects)`.
+4. To recreate the source automatically, save a Live Link preset (*Presets > Save As Preset*) and
+   set it as the project's *Default Live Link Preset*. In a packaged game, call the Blueprint node
+   **Add KiFive Live Link Source** (category *KiFive | Live Link*) in BeginPlay; calling it again
+   returns the existing source.
+
+Source settings (select the source): port, bind address, subject timeout (5 s) and, under
+*Advanced*, **Use Hub Timestamps** (off by default; on: Live Link uses the hub's pose times, which
+evens out Wi-Fi jitter when the hub is on another PC).
+
+### 10.3 Hub on another PC
+
+Set the Live Link target in the dashboard (*Outputs > Live Link (Unreal)*: host = the Unreal PC's
+IP address or name, port 39600, **Apply**), in `hub.toml` (`host` in `[outputs.livelink]`) or with
+`kifive-hub run --livelink HOST[:PORT]`, and open UDP 39600 on the Unreal PC (section 3.2). A host
+name must resolve within 3 s, else the dashboard refuses it. Prefer a wired connection between the
+two PCs: a full skeleton frame (1916 bytes) is larger than one network packet.
+
+### 10.4 Drive a character: KiFive Humanoid Retarget Asset (Manny, MetaHuman, other humanoids)
+
+1. Create an Animation Blueprint for the character's skeleton (e.g. `SK_Mannequin` or the
+   MetaHuman body).
+2. In the AnimGraph: **Live Link Pose** -> **Output Pose**. Set *Live Link Subject Name* =
+   `KiFive`.
+3. Set the node's **Retarget Asset** to **KiFive Humanoid Retarget Asset**.
+4. Use this Animation Blueprint on the character. The asset T-poses the character's reference pose
+   (Manny's A-pose, for example), detects which way it faces, and applies the KiFive rotations; the
+   pelvis moves with the actor, scaled by the hip-height ratio.
+5. For a rig with other bone names, create a Blueprint class with parent *KiFive Humanoid Retarget
+   Asset*, edit its **Bone Map** (KiFive bone -> your bone; `None` skips a bone) and pick that class
+   on the node. Options: *Target Facing*, *Align Palms*, *Translate Pelvis*, *Pelvis Scale
+   Override*, *Apply Curves*.
+
+The asset does no foot IK on the target and does not drive twist bones (the hub already locks the
+feet on the KiFive skeleton).
+
+### 10.5 Alternative: KiFive.glb + IK Retargeter
+
+For full IK Retargeter control:
+
+1. `kifive-hub export-skeleton` writes `KiFive.glb` (the streamed skeleton with a simple mesh).
+2. Import it into Unreal (drag it into the Content Browser). Its bones carry the Mannequin names and
+   its reference pose equals the streamed rest pose (T-pose, facing +Y like Manny).
+3. Animation Blueprint for the KiFive mesh: **Live Link Pose** (`KiFive`, default retarget asset)
+   -> **Output Pose**.
+4. Put the KiFive mesh on your actor (hidden, *Visibility Based Anim Tick Option* = *Always Tick
+   Pose and Refresh Bones*), attach the character mesh and give it an Animation Blueprint with
+   **Retarget Pose From Mesh** and an IK Retargeter between IK Rigs of the KiFive mesh (*Auto Create
+   Retarget Chains* recognises it as a UE5 Mannequin) and your character; align the retarget poses
+   (*Auto Align*).
+
+### 10.6 Face
+
+The face curves use the ARKit blendshape names as Live Link Face does (`JawOpen`, `EyeBlinkLeft`,
+`MouthSmileLeft`, ...; *Left* is the actor's left):
+
+* **MetaHuman face**: in the face Animation Blueprint use the Live Link Face ARKit path with
+  subject `KiFive_Face`, or a **Live Link Pose** node on `KiFive_Face` feeding the ARKit mapping
+  pose asset (`mh_arkit_mapping_pose`).
+* **Any mesh with ARKit morph targets**: a Live Link Pose node on `KiFive_Face`; curves whose names
+  match morph targets drive them.
+* The `KiFive` subject also carries `kf_contact_l` / `kf_contact_r` (1 while a foot is planted) and
+  `kf_confidence`; read them with *Get Curve Value*.
+
+### 10.7 Latency in Unreal
+
+Live Link's default *Engine Time* evaluation adds about 1.5 frames of smoothing delay. For the
+lowest latency set the source's *Evaluation Mode* to *Latest*, or reduce *Engine Time Offset*.
+
+## 11. VMC output for VRM tools
+
+The hub can also send the pose with the VMC protocol (OSC over UDP), for VRM avatars:
+
+1. Dashboard *Outputs > VMC (OSC)*: tick *enabled*, host = the PC running the receiver
+   (`127.0.0.1` for this PC), port 39539, **Apply**. Or start the hub with `--vmc HOST[:PORT]`, or
+   set `[outputs.vmc]` in `hub.toml`.
+2. Tick *ARKit names (perfect sync)* for avatars with perfect-sync blendshapes; by default the VRM 0
+   expressions `A I U E O Blink Blink_L Blink_R` are derived from the face curves (`vrm0`).
+3. Receivers: VRM4U in Unreal (enable *bIgnoreLocalRotation* on its VMC node for VRM 1 models whose
+   rest pose is not normalised), EVMC4U in Unity, VMC4UE, or any other VMC "Marionette" listening on
+   39539. Open UDP 39539 on the receiving PC.
+4. If an avatar's upper body looks wrong, set `send_upper_chest = false` in `[outputs.vmc]`.
+
+## 12. Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| **Phones do not find the hub** (no hub in *Connect*) | Phones and PC on the same router/SSID? Client/AP isolation or a guest network blocks broadcasts. Android 17: local network permission (*Allow*). The beacon goes to `255.255.255.255` and each interface's broadcast address (on Windows the hub assumes /24 subnets); if the phones still do not see it, add the network's broadcast address, e.g. `beacon_targets = ["192.168.50.255"]`, to `[network]`. You can always enter the PC's address manually (*Connect* > *Hub address*). |
+| Phone shows the hub but stays `connecting to ...` / `(waiting for CONFIG)`, dashboard shows no phone | The PC firewall blocks UDP 39500 inbound (the beacon is outbound, so it still gets through): section 3.2, check for a python.exe *block* rule. |
+| Dashboard shows the phone, but no previews / calibration uploads (`upload: ...` on the phone) | TCP 39580 blocked by the firewall, or the hub advertises the wrong address: set `advertise_host = "<PC address>"` in `[network]`. |
+| Upload refused with **409 phone clock not synchronised yet** (phone: `upload: HTTP 409: ...`) | Normal for the first second after connecting. If it persists, the clock-sync pings do not get through (firewall, UDP 39500). |
+| Upload refused with **409 capture timestamps do not match the hub clock** / red warning *"capture timestamps do not match the hub clock (camera timestamp source UNKNOWN not converted, or a clock jump): frames dropped"* | The phone's frames carry impossible timestamps and are dropped. An old app build on a phone whose camera reports `UNKNOWN` timestamps: install the current app (an amber warning *"... not converted to elapsedRealtime: update the kifive app"* says so). After a phone reboot or a hub PC suspend the clock re-syncs within a few seconds. The info line *"camera timestamp source UNKNOWN: timestamps converted to elapsedRealtime"* is harmless. |
+| **"model layout X does not match the hub layout Y"** | The phone runs a model of another keypoint layout. Make `phones.model_id` (and per-phone overrides) match `hub.layout_id` (RTMW models = 1, `rtmpose-m-halpe26` = 2). |
+| *not calibrated* / *needs calibration (resolution changed)* | Calibrate the phone (section 8), or set the resolution back. |
+| **Jitter** | Check the calibration RMS (8.5) and that no phone moved; lock focus and exposure; more light (shorter exposures); add phones or raise them so the body is not occluded; raise *Filter strength*; check the phones' *Loss* and latency in the Phones table (Wi-Fi quality); in Unreal try *Use Hub Timestamps*. |
+| **Latency too high** | The delay follows the slowest contributing phone (Engine card shows it): find the phone with the highest latency p90 in the Phones table (Wi-Fi signal, heat). Use 5/6 GHz, the PC on Ethernet, 60 fps. A fixed lower delay trades latency for jitter. In Unreal use *Evaluation Mode = Latest* (10.7). |
+| Skeleton wrong or flipping left/right | A phone sees the person mirrored or badly: check its preview keypoints; recalibrate if a phone moved; the hub repairs left/right swaps only with 3+ phones seeing the person. |
+| Avatar floats above / sinks into the floor | Floor step (8.3) missing or done with the board upside down; in Unreal, *Pelvis Scale Override* on the retarget asset. |
+| **Phone hot** (amber/red *Thermal* in the dashboard, "phone is hot" on the phone) | Screen off, a fan, no direct sun, no case, *Performance mode (HTP)* = balanced, or 30 fps (9.4). |
+| **Model on the CPU** (`[cpu]`, *"CPU fallback: ..."* on the phone) | Snapdragon 888 / 778G / 7 Gen 4: run `kifive-hub models quantize rtmw-m-256` on the hub and keep *Quantized (a16w8) variant* on *Auto*. Other errors: see Settings > Model (*running: ...*) and `adb logcat -s kifive.ort onnxruntime`; serve only models made by `kifive-hub models fetch`; `android/README.md` has a QNN troubleshooting list. |
+| Model download fails on the phone | Fetch the model on the hub first (`kifive-hub models list` shows what the hub has). |
+| **Live Link subject missing** | Source status `Waiting for data on 0.0.0.0:39600`: hub not running, Live Link output disabled, wrong host/port, or firewall (Unreal on another PC). `Socket error: cannot bind`: another program or a second KiFive source uses the port. `Connected, waiting for frames`: the hub is not tracking (no calibration, phones not in Track/Preview, nobody in view). The subject name on the Live Link Pose node must match (`KiFive` / `KiFive_Face`). See `unreal/KiFiveLiveLink/README.md` for more. |
+| Character faces the wrong way / twisted in Unreal | Set *Target Facing* on the retarget asset; check the Bone Map. |
+| Dashboard: *"recording ... stopped: ..."* | The recording hit a write error (disk full, drive removed); tracking continued. |
+| Hub log: *"nothing received for ... s while phones are online: re-creating the UDP endpoint"* | Harmless when all phones stopped at once. If it repeats while phones stream, check the network. |
+| Dashboard refuses commands (HTTP 403) | It was opened through a proxy or another origin; open it directly at `http://<pc>:39580/`. |

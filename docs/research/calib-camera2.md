@@ -668,6 +668,10 @@ API levels below are [V] from the SDK `platform-37.2_r02/data/api-versions.xml`.
   - `SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME = 1`: same timebase as `SystemClock.elapsedRealtimeNanos()` (API 17),
     so you can compare against any `elapsedRealtimeNanos` reading on the phone.
   - elapsedRealtime and uptime only diverge while the device sleeps.
+  - kifive (implemented after this research): with an UNKNOWN source the app shifts every sensor timestamp
+    to the elapsedRealtime base itself (`t + elapsedRealtimeNanos() - nanoTime()`, re-measured every second)
+    and sets FRAME flag bit3 TS_CONVERTED; the hub drops frames with impossible capture times
+    (`docs/SPEC.md` 2.2).
 - `CaptureResult.SENSOR_TIMESTAMP` (API 21, `Long`, ns) [V]: "Time at start of exposure of first row of the image
   sensor active array". It is identical in all buffers of the same capture.
 - `Image.getTimestamp()` (ns) [V]: depends on the source. For camera outputs it is set by the output's timestamp base.
