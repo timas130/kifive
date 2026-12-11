@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "kifive hub: multi-phone markerless motion capture fusion, streaming to Unreal Engine Live Link and VMC/OSC"
 readme = { text = "Python hub of kifive. See docs/SPEC.md in the repository.", content-type = "text/plain" }
 requires-python = ">=3.11"
-license = { text = "Proprietary" }
+license = "LicenseRef-Proprietary"
 dependencies = [
     "numpy>=2",
     "scipy",

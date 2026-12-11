@@ -44,3 +44,6 @@ kifive_charuco_*.png
 kifive_charuco_*.pdf
 /KiFive.glb
 hub/build/
+
+# CI step logs
+*.log
