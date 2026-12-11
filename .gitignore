@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Hub runtime data (models, calibration, recordings) when kept inside the repo
+hub/kifive-data/
+*.kfrec
+*.onnx
+
+# Android / Gradle
+.gradle/
+android/**/build/
+android/local.properties
+android/.idea/
+android/.kotlin/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Unreal
+unreal/**/Binaries/
+unreal/**/Intermediate/
+unreal/**/Saved/
+unreal/**/DerivedDataCache/
+unreal/KiFiveLiveLink/Tests/build/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
