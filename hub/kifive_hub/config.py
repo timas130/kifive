@@ -53,6 +53,7 @@ __all__ = [
     "DEFAULT_DATA_DIR",
     "ENV_CONFIG",
     "ENV_DATA_DIR",
+    "PHONE_CONFIG_KEYS",
     "PHONE_MODES",
     "PHONE_SETTING_RANGES",
     "CalibrationConfig",
@@ -87,6 +88,9 @@ PROPORTIONS_MODES = ("standard", "actor")
 PHONE_SETTING_RANGES: dict[str, tuple[int, int]] = {
     "width": (64, 8192), "height": (64, 8192), "fps": (1, 240), "calib_interval_ms": (10, 60_000),
     "preview_interval_ms": (0, 60_000), "preview_max_width": (64, 8192), "jpeg_quality": (10, 100)}
+#: Per-phone CONFIG overrides the dashboard's ``set_phone_config`` command accepts (and keeps in
+#: ``dashboard.json``).
+PHONE_CONFIG_KEYS = ("model_id", "width", "height", "fps", "preview_interval_ms", "calib_interval_ms")
 
 
 class ConfigError(ValueError):
@@ -326,6 +330,10 @@ class DashboardSettings:
     filter_strength: float = 1.0                       # 1 = SPEC filter parameters; > 1 smoother
     proportions_mode: str | None = None                # None = engine.proportions_mode
     phone_names: dict[str, str] = field(default_factory=dict)
+    model_id: str | None = None                        # model of all phones; None = [phones] model_id
+    # per-phone CONFIG overrides set with set_phone_config ({device_id: {key: value}}); they replace
+    # those of [phones.overrides]; a null value removes that override (the phone gets the global value)
+    phone_config: dict[str, dict] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> DashboardSettings:
@@ -348,6 +356,12 @@ class DashboardSettings:
             s.phone_names = {}
         else:
             s.phone_names = {str(k): v for k, v in s.phone_names.items() if isinstance(v, str)}
+        if not isinstance(s.model_id, str) or not s.model_id.strip():
+            s.model_id = None
+        if not isinstance(s.phone_config, dict):
+            s.phone_config = {}
+        else:
+            s.phone_config = {str(k).lower(): dict(v) for k, v in s.phone_config.items() if isinstance(v, dict)}
         # a hand-edited (or older, NaN-holding) file must not break the engine at every start
         s.filter_strength = _finite_or(s.filter_strength, 1.0)
         if s.delay_ms is not None:
@@ -364,7 +378,10 @@ class DashboardSettings:
         os.replace(tmp, path)
 
     def apply_to(self, cfg: HubConfig) -> None:
-        """Overlay the persisted output settings onto ``cfg`` (engine settings are applied by the app)."""
+        """Overlay the persisted output settings, the model of all phones and the per-phone CONFIG
+        overrides onto ``cfg`` (engine settings are applied by the app). A value that is not valid
+        for ``cfg`` (e.g. a model of another keypoint layout than ``hub.layout_id``) is skipped
+        with a warning."""
         for target, values in ((cfg.outputs.livelink, self.livelink), (cfg.outputs.vmc, self.vmc)):
             for k, v in values.items():
                 if hasattr(target, k):
@@ -372,6 +389,26 @@ class DashboardSettings:
                         setattr(target, k, _coerce(v, type(getattr(target, k)), f"dashboard.{k}"))
                     except ConfigError as e:
                         log.warning("ignoring dashboard setting: %s", e)
+        layout = cfg.hub.layout_id
+        if self.model_id is not None:
+            try:
+                cfg.phones.model_id = check_phone_setting("model_id", self.model_id, layout, "dashboard.model_id")
+            except ConfigError as e:
+                log.warning("ignoring dashboard setting: %s", e)
+        for did, values in self.phone_config.items():
+            o = cfg.phones.overrides.setdefault(did, {})
+            for k, v in values.items():
+                if k not in PHONE_CONFIG_KEYS:
+                    log.warning("ignoring dashboard setting phone_config.%s.%s (unknown key)", did, k)
+                elif v is None:
+                    o.pop(k, None)
+                else:
+                    try:
+                        o[k] = check_phone_setting(k, v, layout, f"dashboard.phone_config.{did}.{k}")
+                    except ConfigError as e:
+                        log.warning("ignoring dashboard setting: %s", e)
+            if not o:
+                del cfg.phones.overrides[did]
 
 
 def _finite_or(v: Any, default: Any) -> Any:

@@ -23,7 +23,8 @@ Steps: ``intrinsics`` -> ``extrinsics`` -> ``floor`` -> save (``idle`` = ignore 
   the floor step discards older floor frames and only the most recent board placement counts);
   :meth:`set_floor_from_points` uses triangulated ankle/heel points from tracking.
 * :meth:`save` writes ``data_dir/calibration.json`` atomically and keeps timestamped backups of
-  the previous file in ``data_dir/calibration_backups/``.
+  the previous file in ``data_dir/calibration_backups/``; :func:`saved_calibrations` lists the
+  file and its backups (the dashboard's *Load* control).
 * :meth:`status` is a cheap JSON-able progress report (per camera counts, coverage, RMS, hints);
   the number of synchronised extrinsics groups is recounted in the thread pool after uploads.
 
@@ -39,6 +40,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import threading
 from collections.abc import Mapping
@@ -84,7 +86,8 @@ from .world import (
     world_from_floor_points,
 )
 
-__all__ = ["CalibrationSession", "STEPS", "BACKUP_DIR_NAME", "CALIBRATION_FILE_NAME"]
+__all__ = ["CalibrationSession", "STEPS", "BACKUP_DIR_NAME", "CALIBRATION_FILE_NAME", "saved_calibration_path",
+           "saved_calibrations"]
 
 log = logging.getLogger(__name__)
 
@@ -923,3 +926,64 @@ class CalibrationSession:
                 "saved_path": self._saved_path,
                 "error": self._last_error,
             })
+
+
+# ============================================================================================
+# saved calibrations (calibration.json and its backups)
+# ============================================================================================
+
+
+def _backup_pattern(path: Path) -> re.Pattern:
+    """File names :meth:`CalibrationSession.save` gives the backups of ``path``."""
+    return re.compile(re.escape(path.stem) + r"-[0-9]{8}T[0-9]{6}(?:\.[0-9]{1,6})?Z" + re.escape(path.suffix))
+
+
+def saved_calibration_path(path: Path, name: str) -> Path | None:
+    """The file behind ``name`` of :func:`saved_calibrations`: ``path.name`` (the calibration
+    file itself) or ``calibration_backups/<backup file name>``; ``None`` for any other name or a
+    file that does not exist (no other file can be reached this way)."""
+    path = Path(path)
+    if not isinstance(name, str):
+        return None
+    if name == path.name:
+        p = path
+    else:
+        head, sep, fname = name.partition("/")
+        if head != BACKUP_DIR_NAME or not sep or not _backup_pattern(path).fullmatch(fname):
+            return None
+        p = path.parent / BACKUP_DIR_NAME / fname
+    return p if p.is_file() else None
+
+
+def saved_calibrations(path: Path) -> list[dict]:
+    """The calibration file ``path`` (``calibration.json``) followed by its backups in
+    ``calibration_backups/``, newest first. Each entry: ``name`` (for
+    :func:`saved_calibration_path`), ``kind`` (``"current"`` | ``"backup"``), ``created`` (the
+    document's save time, UTC ISO 8601), ``modified`` (file time, UTC), ``bytes``, ``cameras``,
+    ``device_ids``, ``names``, ``world`` (method) and ``error`` (a file that does not load)."""
+    path = Path(path)
+    files: list[tuple[str, str, Path]] = []
+    if path.is_file():
+        files.append((path.name, "current", path))
+    bdir = path.parent / BACKUP_DIR_NAME
+    if bdir.is_dir():
+        pat = _backup_pattern(path)
+        backups = sorted((p for p in bdir.iterdir() if pat.fullmatch(p.name) and p.is_file()),
+                         key=lambda p: p.name, reverse=True)
+        files += [(f"{BACKUP_DIR_NAME}/{p.name}", "backup", p) for p in backups]
+    out = []
+    for name, kind, p in files:
+        entry: dict[str, Any] = {"name": name, "kind": kind, "created": None, "modified": None, "bytes": None,
+                                 "cameras": None, "device_ids": [], "names": [], "world": None, "error": None}
+        try:
+            st = p.stat()
+            entry["bytes"] = st.st_size
+            entry["modified"] = _dt.datetime.fromtimestamp(st.st_mtime, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            calib = Calibration.load(p)
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            entry["error"] = str(e) or type(e).__name__
+        else:
+            entry.update(created=calib.created or None, cameras=len(calib.cameras), device_ids=calib.device_ids,
+                         names=[c.name for c in calib.cameras], world=calib.world.get("method"))
+        out.append(entry)
+    return out

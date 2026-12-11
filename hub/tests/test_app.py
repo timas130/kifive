@@ -508,3 +508,229 @@ async def test_a_phone_with_unconverted_uptime_timestamps_is_flagged_end_to_end(
     p = {q["device_id"]: q for q in st["phones"]}[simulator.phones[1].device_id]
     assert p["ts_converted"] is True and p["fusion"]["bad_time"] == 0 and p["fusion"]["contributing"]
     assert [w["level"] for w in p["warnings"]] == ["info"]
+
+
+# ============================================================================================ models
+def fake_model(data_dir: Path, mid: str, layout_id: int = 1, base_id: str | None = None) -> None:
+    """A complete (but fake) model directory in the hub's model store."""
+    mdir = data_dir / "models" / mid
+    mdir.mkdir(parents=True, exist_ok=True)
+    (mdir / "pose.onnx").write_bytes(b"P" * 10)
+    (mdir / "det.onnx").write_bytes(b"D" * 5)
+    meta = {"id": mid, "name": f"test {mid}", "layout_id": layout_id, "num_kpts": 133 if layout_id == 1 else 26,
+            "pose": {"file": "pose.onnx", "size": 10, "sha256": "x", "input_w": 192, "input_h": 256},
+            "det": {"file": "det.onnx", "size": 5, "sha256": "y", "input_w": 416, "input_h": 416}}
+    if base_id:
+        meta.update(precision="a16w8", base_id=base_id)
+    (mdir / "meta.json").write_text(json.dumps(meta))
+
+
+def configs_sent(app: HubApp) -> list[dict]:
+    out = []
+    for data, _ in app.udp.transport.sent:
+        m = P.decode(data)
+        if isinstance(m, P.JsonMessage) and m.type == P.MSG_CONFIG:
+            out.append(m.body)
+    return out
+
+
+async def test_model_choices_validation_and_persistence(tmp_path: Path, caplog) -> None:
+    fake_model(tmp_path, "rtmw-m-256")
+    fake_model(tmp_path, "rtmw-m-256-a16w8", base_id="rtmw-m-256")
+    fake_model(tmp_path, "rtmpose-m-halpe26", layout_id=2)
+    fake_model(tmp_path, "my-halpe", layout_id=2)                    # not in the catalogue
+    app = make_app(tmp_path, persist=True)
+    a = "00000000000000a1"
+    add_phone(app, a, port=5001)
+    ms = app.state()["models"]
+    assert ms["model_id"] == "rtmw-m-256" and ms["warnings"] == []
+    labels = {c["id"]: (c["label"], c["usable"]) for c in ms["choices"]}
+    assert labels == {"rtmw-m-256": ("rtmw-m-256 (+ a16w8)", True),
+                      "rtmw-m-256-a16w8": ("rtmw-m-256-a16w8 (a16w8 of rtmw-m-256)", True),
+                      "rtmpose-m-halpe26": ("rtmpose-m-halpe26 (layout 2: needs hub.layout_id = 2)", False),
+                      "my-halpe": ("my-halpe (layout 2: needs hub.layout_id = 2)", False)}
+    # ids are validated: the hub's layout, a model of the store or of the catalogue
+    for bad, msg in (("rtmpose-m-halpe26", "layout 2"), ("my-halpe", "layout 2"), ("no-such-model", "unknown model"),
+                     ("../models", "invalid model id"), (7, "model id"), ("", "model id")):
+        r = await app.command({"cmd": "set_model", "model_id": bad})
+        assert r["ok"] is False and msg in r["error"], (bad, r)
+        r = await app.command({"cmd": "set_phone_config", "device_id": a, "model_id": bad or 7})
+        assert r["ok"] is False, (bad, r)
+    assert app.cfg.phones.model_id == "rtmw-m-256" and not app.cfg.dashboard_settings_path.exists()
+    # the model of all phones: a catalogue model that is not fetched yet is accepted with a note
+    app.udp.transport.sent.clear()
+    r = await app.command({"cmd": "set_model", "model_id": "rtmw-l-256"})
+    assert r["ok"] and r["model_id"] == "rtmw-l-256" and r["phones"] == 1
+    assert "kifive-hub" in r["warning"] and "models fetch rtmw-l-256" in r["warning"]
+    assert [c["model_id"] for c in configs_sent(app)] == ["rtmw-l-256"]
+    st = app.state()
+    assert st["hub"]["model_id"] == "rtmw-l-256"
+    assert [w["text"] for w in st["models"]["warnings"]] == [
+        f"model rtmw-l-256 (all phones) is not in the hub's model store {tmp_path / 'models'}: phones that do not "
+        f"have it cannot load it; kifive-hub --data-dir \"{tmp_path}\" models fetch rtmw-l-256"]
+    assert {"id": "rtmw-l-256", "label": "rtmw-l-256 (not on the hub)"}.items() <= st["models"]["choices"][-1].items()
+    # a phone's own model (set_phone_config), then back to the model of all phones ("")
+    r = await app.command({"cmd": "set_phone_config", "device_id": a, "model_id": "rtmw-m-256-a16w8"})
+    assert r["ok"] and r["overrides"] == {"model_id": "rtmw-m-256-a16w8"} and "warning" not in r
+    p = app.state()["phones"][0]
+    assert p["model_override"] == "rtmw-m-256-a16w8" and p["model_wanted"] == "rtmw-m-256-a16w8"
+    assert configs_sent(app)[-1]["model_id"] == "rtmw-m-256-a16w8"
+    saved = json.loads(app.cfg.dashboard_settings_path.read_text())
+    assert saved["model_id"] == "rtmw-l-256" and saved["phone_config"] == {a: {"model_id": "rtmw-m-256-a16w8"}}
+    r = await app.command({"cmd": "set_phone_config", "device_id": a, "model_id": "", "fps": 30})
+    assert r["ok"] and r["overrides"] == {"fps": 30}
+    p = app.state()["phones"][0]
+    assert p["model_override"] is None and p["model_wanted"] == "rtmw-l-256"
+    assert configs_sent(app)[-1]["model_id"] == "rtmw-l-256" and configs_sent(app)[-1]["camera"]["fps"] == 30
+    assert json.loads(app.cfg.dashboard_settings_path.read_text())["phone_config"] == {a: {"model_id": None, "fps": 30}}
+    # a restarted hub starts with the dashboard's choices, which win over hub.toml
+    b = "00000000000000b2"
+    cfg = HubConfig(data_dir=tmp_path)
+    cfg.network.bind, cfg.network.udp_port, cfg.network.http_port, cfg.network.beacon = "127.0.0.1", 0, 0, False
+    cfg.phones.overrides = {a: {"model_id": "rtmw-m-256", "name": "Left"}, b: {"model_id": "rtmw-m-256-a16w8"}}
+    app2 = HubApp(cfg, load_calibration=False, persist_settings=True)
+    assert app2.cfg.phones.model_id == "rtmw-l-256"
+    assert app2.phone_overrides == {a: {"name": "Left", "fps": 30}, b: {"model_id": "rtmw-m-256-a16w8"}}
+    # and logs what is missing from the model store when it starts
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="kifive_hub.app"):
+        await app2.start()
+        await app2.stop()
+    assert sum("model rtmw-l-256 (all phones) is not in the hub's model store" in r.getMessage()
+               for r in caplog.records) == 1
+
+
+async def test_a_phone_that_needs_the_a16w8_variant_is_warned(tmp_path: Path, caplog) -> None:
+    fake_model(tmp_path, "rtmw-m-256")
+    app = make_app(tmp_path)
+    v68, fallback, quant, fine = "00000000000000c1", "00000000000000c2", "00000000000000c3", "00000000000000c4"
+    add_phone(app, v68, port=5001, model={"id": "rtmw-m-256", "layout_id": 1, "backend": "cpu", "loaded": True})
+    app.udp.phones[v68].info["soc"] = "SM8350"                       # Snapdragon 888: HTP v68, no fp16
+    add_phone(app, fallback, port=5002, model={"id": "rtmw-m-256", "layout_id": 1, "backend": "cpu", "loaded": True,
+                                               "precision": "fp32", "error": "QNN graph finalize failed"})
+    add_phone(app, quant, port=5003, model={"id": "rtmw-m-256-a16w8", "layout_id": 1, "backend": "qnn-htp",
+                                            "loaded": True, "precision": "a16w8"})
+    app.udp.phones[quant].info["soc"] = "SM7325"
+    add_phone(app, fine, port=5004, model={"id": "rtmw-m-256", "layout_id": 1, "backend": "qnn-htp", "loaded": True})
+    app.udp.phones[fine].info["soc"] = "SM8650"
+
+    def warnings() -> dict[str, list[str]]:
+        return {p["device_id"]: [f"{w['level']}: {w['text']}" for w in p["warnings"]] for p in app.state()["phones"]}
+
+    w = warnings()
+    fix = f"kifive-hub --data-dir \"{tmp_path}\" models quantize rtmw-m-256"
+    assert w[v68] == [f"warn: needs the a16w8 model rtmw-m-256-a16w8: its NPU (SM8350) has no fp16, so fp32 models "
+                      f"do not run on it; the hub does not have it: {fix}"]
+    assert w[fallback] == [f"warn: needs the a16w8 model rtmw-m-256-a16w8: rtmw-m-256 failed on the NPU and runs on the "
+                           f"CPU (QNN graph finalize failed); the hub does not have it: {fix}"]
+    assert w[quant] == [] and w[fine] == []
+    assert {p["device_id"]: p["model"]["precision"] for p in app.state()["phones"]}[quant] == "a16w8"
+    with caplog.at_level("WARNING", logger="kifive_hub.app"):
+        app._log_model_warnings()
+        app._log_model_warnings()                                     # each warning is logged once
+    assert sum("needs the a16w8 model" in r.getMessage() for r in caplog.records) == 2
+    # once the variant is in the model store, only the CPU fallback's reason is left
+    fake_model(tmp_path, "rtmw-m-256-a16w8", base_id="rtmw-m-256")
+    await app._rescan_models()
+    w = warnings()
+    assert w[v68] == [] and w[quant] == [] and w[fine] == []
+    assert w[fallback] == ["warn: model rtmw-m-256 (runs on the CPU): QNN graph finalize failed"]
+    # a model the phone could not load
+    app.udp.phones[fine].info["model"] = {"id": "rtmw-l-256", "loaded": False, "error": "error: sha256 mismatch"}
+    assert warnings()[fine] == ["warn: model rtmw-l-256: error: sha256 mismatch"]
+
+
+# ============================================================================================ saved calibrations
+async def test_saved_calibrations_are_listed_and_loaded(tmp_path: Path) -> None:
+    from kifive_hub.calibration.session import CalibrationSession
+
+    a, b, c = ground_truth(3), ground_truth(2), Simulator(SimConfig(phones=4, seed=8)).ground_truth()
+    for calib in (a, b, c):                                         # calibration.json = c; backups of a and b
+        CalibrationSession(calib.board, tmp_path, initial=calib).save(tmp_path / "calibration.json")
+        time.sleep(0.002)
+    bdir = tmp_path / "calibration_backups"
+    (bdir / "calibration-20000101T000000.000000Z.json").write_text("{broken")
+    (bdir / "notes.json").write_text("{}")                          # not a backup
+    current = (tmp_path / "calibration.json").read_bytes()
+    cfg = HubConfig(data_dir=tmp_path)
+    cfg.network.bind, cfg.network.udp_port, cfg.network.http_port, cfg.network.beacon = "127.0.0.1", 0, 0, False
+    app = HubApp(cfg, persist_settings=False)
+    assert app.calibration.device_ids == c.device_ids
+    await app.start()
+    base = f"http://127.0.0.1:{app.http_port}"
+    try:
+        async with aiohttp.ClientSession() as cs:
+            async with cs.get(base + "/api/calibration/files") as r:
+                listing = await r.json()
+            files = listing["files"]
+            assert listing["path"] == str(tmp_path / "calibration.json")
+            assert [(f["kind"], f["cameras"]) for f in files] == [("current", 4), ("backup", 2), ("backup", 3),
+                                                                   ("backup", None)]
+            assert files[0]["name"] == "calibration.json" and files[0]["device_ids"] == c.device_ids
+            assert all(f["name"].startswith("calibration_backups/calibration-") for f in files[1:])
+            assert files[1]["created"] and files[1]["world"] and files[3]["error"]
+            # load a backup: in use at once, calibration.json untouched
+            async with cs.post(base + "/api/calibration/load", json={"file": files[2]["name"]}) as r:
+                res = await r.json()
+            assert r.status == 200 and res == {"ok": True, "cameras": a.device_ids, "saved": False,
+                                               "file": files[2]["name"]}
+            assert app.engine.calibration.device_ids == a.device_ids
+            assert (tmp_path / "calibration.json").read_bytes() == current
+            async with cs.get(base + "/api/state") as r:
+                summ = (await r.json())["calibration"]
+            assert summ["source"] == "loaded" and summ["loaded_from"] == files[2]["name"] and len(summ["cameras"]) == 3
+            # names outside the listing, unreadable files
+            for bad in ("../hub_id", "calibration_backups/../calibration.json", "calibration_backups/notes.json",
+                        "/etc/passwd", "calibration_backups/calibration-29990101T000000Z.json", 5):
+                async with cs.post(base + "/api/calibration/load", json={"file": bad}) as r:
+                    assert r.status == 400 and "no saved calibration" in (await r.json())["error"], bad
+            async with cs.post(base + "/api/calibration/load", json={"file": files[3]["name"]}) as r:
+                assert r.status == 400 and "cannot load" in (await r.json())["error"]
+            assert app.engine.calibration.device_ids == a.device_ids
+            # not while the wizard computes
+            async with app._calib_lock:
+                app.calib_busy = "extrinsics"
+                assert await app.calibration_action("load", {"file": "calibration.json"}) == {
+                    "ok": False, "error": "busy (extrinsics)"}
+            app.calib_busy = None
+            # calibration.json itself is as Revert
+            async with cs.post(base + "/api/calibration/load", json={"file": "calibration.json"}) as r:
+                assert (await r.json())["ok"]
+            assert app.calibration_summary()["source"] == "file" and app.calibration_summary()["loaded_from"] is None
+            # with "save": the backup becomes calibration.json, the old one is backed up
+            async with cs.post(base + "/api/calibration/load", json={"file": files[1]["name"], "save": True}) as r:
+                assert (await r.json())["saved"] is True
+            assert Calibration.load(tmp_path / "calibration.json").device_ids == b.device_ids
+            async with cs.get(base + "/api/calibration/files") as r:
+                files2 = (await r.json())["files"]
+            assert [f["cameras"] for f in files2] == [2, 4, 2, 3, None]
+    finally:
+        await app.stop()
+
+
+async def test_simulator_installs_its_ground_truth_without_saving_it(tmp_path: Path) -> None:
+    saved = ground_truth(3)
+    saved.save(tmp_path / "calibration.json")
+    before = (tmp_path / "calibration.json").read_bytes()
+    cfg = HubConfig(data_dir=tmp_path)
+    cfg.network.bind, cfg.network.udp_port, cfg.network.http_port, cfg.network.beacon = "127.0.0.1", 0, 0, False
+    app = HubApp(cfg, persist_settings=False)
+    await app.start()
+    sim = Simulator(SimConfig(phones=2, seed=4, board_step="none", hub_port=app.udp.port))
+    await sim.start()
+    try:
+        r = await sim.install_ground_truth(timeout_s=10.0)
+        assert r["ok"] and r["saved"] is False
+        assert app.engine.calibration.device_ids == sim.ground_truth().device_ids
+        assert app.calibration_summary()["source"] == "uploaded"
+        assert (tmp_path / "calibration.json").read_bytes() == before
+        assert not (tmp_path / "calibration_backups").exists()
+        assert (await app.calibration_action("revert"))["calibrated"]
+        assert app.engine.calibration.device_ids == saved.device_ids
+        r = await sim.install_ground_truth(save=True, timeout_s=10.0)
+        assert r["ok"] and r["saved"] is True
+        assert Calibration.load(tmp_path / "calibration.json").device_ids == sim.ground_truth().device_ids
+        assert [f["kind"] for f in app.calibration_files()] == ["current", "backup"]
+    finally:
+        await sim.stop()
+        await app.stop()

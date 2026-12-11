@@ -70,6 +70,10 @@ __all__ = [
     "QUANTIZED_PRECISIONS",
     "variant_id",
     "split_variant_id",
+    "catalog_layout_id",
+    "is_model_id",
+    "NPU_NEEDS_QUANTIZED_SOCS",
+    "soc_needs_quantized",
 ]
 
 # --------------------------------------------------------------------------------------------
@@ -236,6 +240,23 @@ def catalog_layout_id(model_id: str) -> int | None:
     catalogue, e.g. a model copied in by hand)."""
     spec = CATALOG.get(split_variant_id(model_id)[0])
     return None if spec is None else spec.layout_id
+
+
+def is_model_id(model_id: Any) -> bool:
+    """``True`` for a well-formed model id (lowercase letters, digits, ``.``, ``_``, ``-``; at
+    most 64 characters): the name of a model directory the hub may serve."""
+    return isinstance(model_id, str) and _MODEL_ID_RE.fullmatch(model_id) is not None
+
+
+#: ``Build.SOC_MODEL`` values whose Hexagon NPU has no fp16: HTP v68 (Snapdragon 888 / 780G /
+#: 778G(+), 8cx Gen 3) and the Snapdragon 7 Gen 4. fp32 models do not compile there, so such a
+#: phone needs the a16w8 variant of its model (the Android app's ``HtpSoc.needsQuantized``).
+NPU_NEEDS_QUANTIZED_SOCS: frozenset[str] = frozenset({"SM8350", "SM7325", "SM8325", "SC8280X", "SM7750"})
+
+
+def soc_needs_quantized(soc: Any) -> bool:
+    """``True`` when a phone with this SoC (STATUS ``soc``) can run only quantized models on its NPU."""
+    return isinstance(soc, str) and soc.strip().upper() in NPU_NEEDS_QUANTIZED_SOCS
 
 
 class ModelFetchError(RuntimeError):

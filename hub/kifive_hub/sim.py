@@ -1028,9 +1028,11 @@ class Simulator:
             await ph.stop()
         self.executor.shutdown(wait=False, cancel_futures=True)
 
-    async def install_ground_truth(self, save: bool = True, timeout_s: float = 10.0) -> dict:
+    async def install_ground_truth(self, save: bool = False, timeout_s: float = 10.0) -> dict:
         """Send the ground-truth calibration to the hub (``POST /api/calibration/load``) once a CONFIG
-        told the phones where the hub's HTTP server is."""
+        told the phones where the hub's HTTP server is. The hub uses it until it restarts or the
+        dashboard reverts / loads another calibration; only with ``save`` does it replace the hub's
+        ``calibration.json`` (the old file goes to ``calibration_backups/``)."""
         t_end = now_s() + timeout_s
         ph = self.phones[0]
         while ph.http_base is None and now_s() < t_end:

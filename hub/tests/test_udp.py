@@ -243,7 +243,7 @@ def test_status_values_of_the_wrong_type_are_not_passed_on() -> None:
         "device_id": DID, "name": "ok", "state": "track", "device_model": {"x": 1}, "android_sdk": "34",
         "camera": {"width": 1280, "height": "720", "fps": 60.0, "upright_rotation_deg": xss, "focus_locked": "yes",
                    "timestamp_source": "UNKNOWN", "iso": 400},
-        "model": {"id": "rtmw-m-256", "layout_id": "1", "loaded": True},
+        "model": {"id": "rtmw-m-256", "layout_id": "1", "loaded": True, "precision": 16, "error": "QNN: no fp16"},
         "stats": {"battery_pct": xss, "battery_temp_c": 31.5, "thermal_status": 1.5, "charging": 1, "fps": "60"}}),
         ("10.0.0.1", 1), clk())
     js = hub.phones[DID].to_json(clk())
@@ -252,7 +252,8 @@ def test_status_values_of_the_wrong_type_are_not_passed_on() -> None:
     assert js["camera"]["focus_locked"] is None and js["camera"]["timestamp_source"] == "UNKNOWN"
     assert js["device_model"] is None and js["android_sdk"] is None and js["thermal_status"] is None
     assert js["charging"] is None and js["phone_fps"] is None and js["battery_temp_c"] == 31.5
-    assert js["model"] == {"id": "rtmw-m-256", "layout_id": None, "backend": None, "loaded": True}
+    assert js["model"] == {"id": "rtmw-m-256", "layout_id": None, "backend": None, "loaded": True, "precision": None,
+                           "error": "QNN: no fp16"}
     assert hub.phones[DID].upright_deg() is None and hub.phones[DID].model_layout_id() is None
 
 

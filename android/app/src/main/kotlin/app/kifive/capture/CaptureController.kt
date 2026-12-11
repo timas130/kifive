@@ -751,7 +751,7 @@ class CaptureController(private val context: Context, val settings: AppSettings)
             calibIntervalMs = calibIntervalMs, previewIntervalMs = if (m == PhoneMode.PREVIEW && previewIntervalMs <= 0) 500 else previewIntervalMs,
             previewMaxWidth = previewMaxWidth, jpegQuality = jpegQuality, uploadUrl = url,
             timestampRealtime = cameraInfo?.timestampRealtime == true, detectorInterval = s.detectorInterval.coerceIn(1, 1000),
-            framePeriodNs = 1_000_000_000L / fps.coerceAtLeast(1),
+            framePeriodNs = camera.frameInterval.periodNs(fps),
             emptySceneDetectorMs = FrameSchedule.emptySceneDetectorMs(m, hot),
             minModelIntervalMs = FrameSchedule.minModelIntervalMs(m, hot),
         )

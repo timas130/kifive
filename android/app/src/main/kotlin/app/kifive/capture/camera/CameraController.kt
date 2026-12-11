@@ -29,6 +29,7 @@ import android.util.Size
 import android.view.Surface
 import app.kifive.capture.ExposureMode
 import app.kifive.capture.core.camera.Camera2Intrinsics
+import app.kifive.capture.core.camera.FrameIntervalEstimator
 import app.kifive.capture.core.camera.LockIntent
 import app.kifive.capture.core.camera.ReopenBackoff
 import java.util.concurrent.Executor
@@ -56,7 +57,8 @@ import kotlin.math.roundToInt
  *   maximum (default 1/250 s, against motion blur) becomes a manual exposure of that maximum with
  *   the ISO raised to keep the brightness (needs MANUAL_SENSOR); or fully manual.
  * * Per-frame `SENSOR_EXPOSURE_TIME` / `SENSOR_ROLLING_SHUTTER_SKEW` are recorded by
- *   `SENSOR_TIMESTAMP` in [metaCache].
+ *   `SENSOR_TIMESTAMP` in [metaCache]; the real frame period (auto exposure may run slower than
+ *   the requested fps) is measured from consecutive `SENSOR_TIMESTAMP`s in [frameInterval].
  *
  * All camera work happens on one handler thread; the public methods are thread-safe.
  */
@@ -133,6 +135,9 @@ class CameraController(private val context: Context, private val listener: Liste
 
     /** Frame metadata by sensor timestamp (read by the processing thread). */
     val metaCache = FrameMetaCache()
+
+    /** Measured frame period of the current session (read by the processing thread). */
+    val frameInterval = FrameIntervalEstimator()
 
     private val manager = context.getSystemService(CameraManager::class.java)
     private val thread = HandlerThread("kf-camera").apply { start() }
@@ -425,6 +430,7 @@ class CameraController(private val context: Context, private val listener: Liste
         frameCount = 0
         intrinsicsDone = false
         metaCache.clear()
+        frameInterval.reset()
         val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         val afOff = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(CameraMetadata.CONTROL_AF_MODE_OFF) == true
         val f = intent.initialFocus(minFocus, afOff)
@@ -675,6 +681,7 @@ class CameraController(private val context: Context, private val listener: Liste
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
             val fd = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
             metaCache.put(FrameMetaCache.Entry(ts, exp ?: 0L, skew ?: 0L, iso ?: 0, fd ?: -1f))
+            frameInterval.add(ts)
             lastExposureNs = exp ?: lastExposureNs
             lastIso = iso ?: lastIso
             lastFocus = fd ?: lastFocus

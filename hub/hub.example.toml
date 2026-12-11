@@ -6,8 +6,9 @@
 # data_dir = "~/.kifive"
 #
 # Settings changed in the dashboard (Live Link / VMC targets, delay, filter strength, proportions
-# mode, phone names) are stored in <data_dir>/dashboard.json and override this file; delete that
-# file to go back to these values.
+# mode, phone names, the model of all phones and per-phone settings such as a phone's model) are
+# stored in <data_dir>/dashboard.json and override this file; delete that file to go back to these
+# values.
 
 [hub]
 name = ""                 # hub name shown on the phones; "" = this computer's host name
@@ -36,7 +37,9 @@ width = 1280
 height = 720
 fps = 60
 model_id = "rtmw-m-256"   # see `kifive-hub models list`; its keypoint layout must be hub.layout_id
-calib_interval_ms = 250   # JPEG upload period in calibrate mode (full resolution)
+calib_interval_ms = 250   # calibrate mode: slot length on the hub clock; each phone uploads at most one
+                          # full-size JPEG per slot (the frame captured at the slot time), so the
+                          # phones' views of the board are synchronised
 preview_interval_ms = 500 # preview JPEG period in preview mode (and in track mode when > 0)
 preview_max_width = 640
 jpeg_quality = 90

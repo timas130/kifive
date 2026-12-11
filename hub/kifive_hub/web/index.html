@@ -78,6 +78,10 @@
 
   <section class="card wide">
     <h2>Phones <span class="grow"></span><span id="phones-summary" class="muted"></span></h2>
+    <div class="row" id="model-row"><span class="lbl">Model (all phones)</span>
+      <select id="model-all" title="Keypoint model of every phone without its own choice in the Model column (kept in dashboard.json)"></select>
+      <span class="muted small" id="model-note">Models in the hub's model store. A phone whose NPU needs an a16w8 variant (Snapdragon 888 / 778G, ...) takes it automatically when it is in the store: choose the base model.</span></div>
+    <div id="model-warnings"></div>
     <div class="tablewrap">
       <table>
         <thead><tr>
@@ -137,6 +141,8 @@
           <button data-act="step" data-arg="idle">Stop capture</button>
           <button data-act="revert" title="Reload calibration.json">Revert</button>
           <a class="btn" href="/api/calibration/file" download="calibration.json">Download</a></div>
+        <div class="row"><select id="calib-files" title="calibration.json and its backups in calibration_backups/, newest first"></select>
+          <button id="calib-load" title="Use the chosen calibration now; Save &amp; use makes it calibration.json">Load</button></div>
       </div>
     </div>
     <div class="tablewrap">

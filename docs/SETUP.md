@@ -202,12 +202,12 @@ elsewhere (change it with `kifive-hub --data-dir DIR ...` or `$KIFIVE_DATA_DIR`)
 | Path | Content |
 |---|---|
 | `hub.toml` | configuration (optional; copy `hub\hub.example.toml`, which lists every key with its default) |
-| `calibration.json`, `calibration_backups\` | the calibration in use and earlier versions |
+| `calibration.json`, `calibration_backups\` | the saved calibration and its earlier versions (the last 20; section 8.4) |
 | `models\<id>\` | models served to the phones; `model-cache\` holds the downloaded zips |
 | `recordings\` | `.kfrec` recordings |
 | `snapshots\<device_id>\` | full-size snapshots taken with the dashboard's *Snap* button |
 | `calib_frames\` | saved calibration uploads (only with `calibration.record_frames = true`) |
-| `dashboard.json` | settings changed in the dashboard (outputs, delay, filter, proportions, phone names); they override `hub.toml`, delete the file to go back |
+| `dashboard.json` | settings changed in the dashboard (outputs, delay, filter, proportions, phone names, the model of all phones, per-phone models); they override `hub.toml`, delete the file to go back |
 
 `kifive-hub config` prints the effective configuration. Settings you may want in `hub.toml`:
 
@@ -272,6 +272,46 @@ RTMW-m). The variant is smaller and slightly faster on every phone; with the pho
 *Quantized (a16w8) variant: Auto (when the NPU needs it)* (the default) only the phones that need it
 use it. The Halpe-26 variant is less accurate (about 2 px) and only meant for v68 phones.
 
+### Switch the model
+
+The model can be changed at any time. The calibration stays valid: it describes the cameras, not
+the model.
+
+1. Put the model into the hub's model store: `kifive-hub models fetch rtmw-l-256` (any id from
+   `kifive-hub models list`). For Snapdragon 888 / 778G / 7 Gen 4 phones also run
+   `kifive-hub models quantize rtmw-l-256` (it fetches the base model first if needed).
+2. Choose it, in the dashboard or in `hub.toml`:
+   * **Dashboard**, *Phones* card: **Model (all phones)** lists the models in the hub's model
+     store. Choose the base model (e.g. `rtmw-l-256 (+ a16w8)`): phones whose NPU needs the a16w8
+     variant take it by themselves when the hub has it. Models of another keypoint layout are
+     listed but cannot be chosen (`... (layout 2: needs hub.layout_id = 2)`). For one phone use
+     the **Model** column of the Phones table; its first entry, *all phones (...)*, removes that
+     phone's own choice. The line below it shows what the phone runs, e.g.
+     `running: rtmw-l-256 qnn-htp`. Both choices are kept in `dashboard.json` and win over
+     `hub.toml`.
+   * **`hub.toml`**: `model_id` in `[phones]` (all phones) or in a phone's
+     `[phones.overrides."<device id>"]`, then restart the hub. A model chosen in the dashboard
+     still wins: choose again in the dashboard, or remove `model_id` / `phone_config` from
+     `dashboard.json`.
+3. The hub sends the new model id to the phones (CONFIG). A phone that does not have the model
+   downloads it from the hub (section 5.5) and compiles it on its first NPU start (tens of
+   seconds). The Phones card and the hub log warn about a chosen model that is not in the hub's
+   model store, and about a phone that needs an a16w8 variant the hub does not have, with the
+   command that fixes it.
+
+**Halpe-26** (`rtmpose-m-halpe26`: body and feet only, no face and no fingers) uses another
+keypoint layout, which the dashboard cannot change. Set both in `hub.toml` and restart the hub:
+
+```toml
+[hub]
+layout_id = 2
+
+[phones]
+model_id = "rtmpose-m-halpe26"
+```
+
+To go back, set `layout_id = 1` and an RTMW model.
+
 ## 5. The Android app
 
 ### 5.1 Build and install
@@ -287,6 +327,18 @@ cd C:\kifive\android
 
 (Point Gradle at the SDK with `ANDROID_HOME` or a `local.properties` file containing
 `sdk.dir=...`.) The APK is `app\build\outputs\apk\debug\app-debug.apk` (about 130 MB, arm64).
+
+On the Windows command line `gradlew.bat` also needs `JAVA_HOME` (Android Studio's bundled JBR
+works), and `adb` is in the SDK's `platform-tools` folder, which is not on `PATH`. In PowerShell,
+with Android Studio's default locations:
+
+```powershell
+$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+$env:Path += ";$env:ANDROID_HOME\platform-tools"
+```
+
+Running the `app` configuration from Android Studio needs none of this.
 
 On each phone enable *Developer options* (Settings > About phone > tap *Build number* 7 times) and
 *USB debugging*, connect it by USB and install:
@@ -324,8 +376,8 @@ so you can tell the phones apart.
 
 ### 5.4 Settings
 
-The hub decides the mode, the camera resolution and frame rate and the model (from `hub.toml`);
-the phone follows. The app's Settings hold the rest:
+The hub decides the mode, the camera resolution and frame rate and the model (from `hub.toml`, or
+the dashboard's model choice, section 4); the phone follows. The app's Settings hold the rest:
 
 | Setting | Default | Notes |
 |---|---|---|
@@ -454,6 +506,29 @@ again). *Stop capture* makes the wizard ignore further uploads; *Revert* reloads
 *Download* saves a copy. Then click **Track** in the header (the phones stay in Calibrate mode
 until you change the mode).
 
+The line above the buttons says which calibration is in use and whether it is saved (`saved`, or
+`NOT saved` with the reason).
+
+**Going back to an earlier calibration.** Every *Save & use* first copies the previous
+`calibration.json` to `calibration_backups\calibration-<UTC time>.json` (the last 20 are kept).
+The list below the buttons holds `calibration.json` and these backups, newest first, with their
+number of cameras, save time and floor method. Pick one and press **Load**: the hub uses it at
+once (the frames captured in the wizard are discarded, so the dashboard asks first). A loaded
+backup is not saved (`NOT saved (loaded from calibration_backups/...)`): press **Save & use** to
+make it `calibration.json` (the current file is backed up first), or *Revert* to go back.
+*Load* is refused while a wizard computation runs.
+
+Without the dashboard, copy the backup over `calibration.json` and press *Revert* (or restart the
+hub); unlike *Save & use*, this keeps no copy of the replaced file:
+
+```powershell
+Copy-Item "$env:USERPROFILE\.kifive\calibration_backups\calibration-20261211T101500.123456Z.json" "$env:USERPROFILE\.kifive\calibration.json"
+```
+
+`kifive-hub sim --install-gt` (the simulator, README) replaces the calibration in use but not
+`calibration.json`: *Revert* or a hub restart brings the rig's calibration back. Only
+`kifive-hub sim --save-gt` overwrites the file (with a backup).
+
 ### 8.5 What good numbers look like
 
 | Value | Good | Investigate |
@@ -563,7 +638,7 @@ congested network (more latency, less load). After changing the resolution, cali
 * Replay a take through the fusion again, e.g. with another calibration or into Unreal:
 
   ```powershell
-  kifive-hub replay take1.kfrec --info                          # what it contains
+  kifive-hub replay take1 --info                                # what it contains (a name is looked up in recordings\)
   kifive-hub replay take1.kfrec --livelink 127.0.0.1:39600      # stream to Unreal in real time
   kifive-hub replay take1.kfrec --max-speed --out take1.npz     # solved poses to a file
   kifive-hub replay take1.kfrec --calibration other.json --speed 0.5
@@ -582,6 +657,21 @@ congested network (more latency, less load). After changing the resolution, cali
    project: add any C++ class once, or build from the IDE in *Development Editor*.)
 3. Check *Edit > Plugins > Animation > KiFive Live Link* is enabled (it is by default; it also
    enables Epic's Live Link plugin) and restart the editor if asked.
+
+The plugin has **not been compiled with Unreal Build Tool** in this repository (only its
+engine-independent core is built and tested, with g++ and clang), so a build error on your engine
+version is possible. If Unreal reports that the modules could not be compiled:
+
+1. Close the editor. Right-click the `.uproject` > *Generate Visual Studio project files* (a
+   Blueprint-only project needs a C++ class first, step 2).
+2. Open the generated `<YourProject>.sln` in Visual Studio 2022, choose the *Development Editor*
+   configuration and the *Win64* platform, and build the project (*Build > Build Solution*).
+3. The *Error List* / *Output* window shows the compiler errors (file and line in
+   `Plugins\KiFiveLiveLink\Source\...`); the editor's log is in `<YourProject>\Saved\Logs\`.
+   Fix them or report them together with the engine version; once the build succeeds, open the
+   `.uproject` again.
+
+Without Visual Studio, section 11 (VMC into the prebuilt VRM4U plugin) works with no C++ build.
 
 ### 10.2 Add the source
 
@@ -625,6 +715,14 @@ two PCs: a full skeleton frame (1916 bytes) is larger than one network packet.
 The asset does no foot IK on the target and does not drive twist bones (the hub already locks the
 feet on the KiFive skeleton).
 
+**Seeing it move in the editor.** A character placed in the level evaluates its Animation
+Blueprint in the editor viewport only while the game runs, so without that it stays in its
+reference pose although the Live Link subject is green. Either press **Play** (or **Simulate**),
+or select the character's Skeletal Mesh component and tick **Update Animation in Editor**
+(Details panel); a *Live Link Skeletal Animation* component on the actor also makes its skeletal
+meshes animate in the editor. The Animation Blueprint editor's preview viewport runs the
+Animation Blueprint too and shows the live pose while you edit it.
+
 ### 10.5 Alternative: KiFive.glb + IK Retargeter
 
 For full IK Retargeter control:
@@ -639,17 +737,39 @@ For full IK Retargeter control:
    **Retarget Pose From Mesh** and an IK Retargeter between IK Rigs of the KiFive mesh (*Auto Create
    Retarget Chains* recognises it as a UE5 Mannequin) and your character; align the retarget poses
    (*Auto Align*).
+5. Press **Play** / **Simulate** to see the character move, or tick **Update Animation in Editor**
+   on both skeletal mesh components (see the end of 10.4).
 
 ### 10.6 Face
 
 The face curves use the ARKit blendshape names as Live Link Face does (`JawOpen`, `EyeBlinkLeft`,
-`MouthSmileLeft`, ...; *Left* is the actor's left):
+`MouthSmileLeft`, ...; *Left* is the actor's left), with values from 0 to 1. The hub computes
+**19 of the 52 ARKit curves** from the 68 face keypoints of the RTMW models:
+
+| Area | Curves |
+|---|---|
+| Jaw and mouth | `JawOpen`, `MouthClose`, `MouthFunnel`, `MouthPucker`, `MouthSmileLeft`, `MouthSmileRight`, `MouthFrownLeft`, `MouthFrownRight`, `MouthStretchLeft`, `MouthStretchRight` |
+| Eyes | `EyeBlinkLeft`, `EyeBlinkRight`, `EyeWideLeft`, `EyeWideRight` |
+| Brows | `BrowInnerUp`, `BrowDownLeft`, `BrowDownRight`, `BrowOuterUpLeft`, `BrowOuterUpRight` |
+
+Not produced: eye gaze (`EyeLook*`) and `EyeSquint*`, `JawForward` / `JawLeft` / `JawRight`,
+`MouthLeft` / `MouthRight`, `MouthRoll*`, `MouthShrug*`, `MouthPress*`, `MouthDimple*`,
+`MouthUpperUp*`, `MouthLowerDown*`, `CheekPuff`, `CheekSquint*`, `NoseSneer*` and `TongueOut`,
+nor Live Link Face's head and eye rotation curves (`HeadYaw`, `HeadPitch`, `HeadRoll`,
+`LeftEyeYaw` ...). The head turns with the `head` and neck bones of the `KiFive` body subject;
+there are no eye bones. With `rtmpose-m-halpe26` (no face keypoints) all face curves stay at 0.
+Expect coarser curves than from a head-mounted camera (section 9.2); **Neutral face** (9.2)
+improves them.
 
 * **MetaHuman face**: in the face Animation Blueprint use the Live Link Face ARKit path with
   subject `KiFive_Face`, or a **Live Link Pose** node on `KiFive_Face` feeding the ARKit mapping
-  pose asset (`mh_arkit_mapping_pose`).
+  pose asset (`mh_arkit_mapping_pose`). On the MetaHuman Blueprint (Details panel, *Live Link*
+  section) set the face subject (*LLink Face Subj*) to `KiFive_Face` and leave the Live Link
+  head-rotation option (*LLink Face Head*) **off**: KiFive sends no head rotation curves, and
+  the body subject already turns the head.
 * **Any mesh with ARKit morph targets**: a Live Link Pose node on `KiFive_Face`; curves whose names
-  match morph targets drive them.
+  match morph targets drive them only when the curve is flagged as a morph target curve on the
+  Skeleton (Skeleton editor, *Anim Curves* tab): check the flag if a face does not move.
 * The `KiFive` subject also carries `kf_contact_l` / `kf_contact_r` (1 while a foot is planted) and
   `kf_confidence`; read them with *Get Curve Value*.
 
@@ -660,7 +780,28 @@ lowest latency set the source's *Evaluation Mode* to *Latest*, or reduce *Engine
 
 ## 11. VMC output for VRM tools
 
-The hub can also send the pose with the VMC protocol (OSC over UDP), for VRM avatars:
+The hub can also send the pose with the VMC protocol (OSC over UDP), for VRM avatars.
+
+**Unreal without a C++ build.** The KiFive Live Link plugin must be compiled (section 10.1). If
+you have no Visual Studio, use the VMC output with the third-party **VRM4U** plugin
+(github.com/ruyo/VRM4U, MIT licence): its releases page offers the plugin per engine version,
+ready to unzip into `<YourProject>\Plugins\` (prebuilt for Windows), and it imports `.vrm` avatars
+and receives VMC in an Animation Blueprint (its *VrmVMC* node, default port 39539). What this
+route drives and what it does not:
+
+* Drives the VRM humanoid bones: hips (with the root motion), spine, chest, upper chest, neck,
+  head, shoulders, arms, hands, legs, feet, toes and all finger bones (thumb, index, middle, ring,
+  little: proximal, intermediate, distal).
+* Face: the VRM 0 expressions `A I U E O Blink Blink_L Blink_R` derived from the face curves, or
+  with *ARKit names (perfect sync)* also the 19 ARKit curves of 10.6, for avatars that have
+  perfect-sync blend shapes.
+* Does not: the avatar must be a VRM import, since the VrmVMC node reads the stream itself rather
+  than through Live Link (the retarget asset and the Manny / MetaHuman setups of section 10 do
+  not apply); no eye bones or gaze, no foot-contact or confidence curves, no twist bones. VRM 1
+  avatars may need *bIgnoreLocalRotation* (step 3), and VRM4U maps VRM 1 thumbs differently
+  from VRM 0 (`docs/research/vmc-osc.md`).
+
+Set it up:
 
 1. Dashboard *Outputs > VMC (OSC)*: tick *enabled*, host = the PC running the receiver
    (`127.0.0.1` for this PC), port 39539, **Apply**. Or start the hub with `--vmc HOST[:PORT]`, or
@@ -679,7 +820,7 @@ The hub can also send the pose with the VMC protocol (OSC over UDP), for VRM ava
 | **Phones do not find the hub** (no hub in *Connect*) | Phones and PC on the same router/SSID? Client/AP isolation or a guest network blocks broadcasts. Android 17: local network permission (*Allow*). The beacon goes to `255.255.255.255` and each interface's broadcast address (on Windows the hub assumes /24 subnets); if the phones still do not see it, add the network's broadcast address, e.g. `beacon_targets = ["192.168.50.255"]`, to `[network]`. You can always enter the PC's address manually (*Connect* > *Hub address*). |
 | Phone shows the hub but stays `connecting to ...` / `(waiting for CONFIG)`, dashboard shows no phone | The PC firewall blocks UDP 39500 inbound (the beacon is outbound, so it still gets through): section 3.2, check for a python.exe *block* rule. |
 | Dashboard shows the phone, but no previews / calibration uploads (`upload: ...` on the phone) | TCP 39580 blocked by the firewall, or the hub advertises the wrong address: set `advertise_host = "<PC address>"` in `[network]`. |
-| Upload refused with **409 phone clock not synchronised yet** (phone: `upload: HTTP 409: ...`) | Normal for the first second after connecting. If it persists, the clock-sync pings do not get through (firewall, UDP 39500). |
+| Upload refused with **409 phone clock not synchronised yet** (phone: `upload: HTTP 409: ...`) | Normal for the first second after connecting. If it persists, the clock-sync pings do not get through (firewall, UDP 39500). After 3 failed uploads in a row the phone slows its calibration / preview uploads down (2 s, then 4, 8, at most 10 s between tries; status panel: `uploads backing off: 5 failed in a row, one try per 8 s, next in 3 s`) until an upload succeeds, the mode changes or it connects to another hub. |
 | Upload refused with **409 capture timestamps do not match the hub clock** / red warning *"capture timestamps do not match the hub clock (camera timestamp source UNKNOWN not converted, or a clock jump): frames dropped"* | The phone's frames carry impossible timestamps and are dropped. An old app build on a phone whose camera reports `UNKNOWN` timestamps: install the current app (an amber warning *"... not converted to elapsedRealtime: update the kifive app"* says so). After a phone reboot or a hub PC suspend the clock re-syncs within a few seconds. The info line *"camera timestamp source UNKNOWN: timestamps converted to elapsedRealtime"* is harmless. |
 | **"model layout X does not match the hub layout Y"** | The phone runs a model of another keypoint layout. Make `phones.model_id` (and per-phone overrides) match `hub.layout_id` (RTMW models = 1, `rtmpose-m-halpe26` = 2). |
 | *not calibrated* / *needs calibration (resolution changed)* | Calibrate the phone (section 8), or set the resolution back. |
@@ -688,9 +829,12 @@ The hub can also send the pose with the VMC protocol (OSC over UDP), for VRM ava
 | Skeleton wrong or flipping left/right | A phone sees the person mirrored or badly: check its preview keypoints; recalibrate if a phone moved; the hub repairs left/right swaps only with 3+ phones seeing the person. |
 | Avatar floats above / sinks into the floor | Floor step (8.3) missing or done with the board upside down; in Unreal, *Pelvis Scale Override* on the retarget asset. |
 | **Phone hot** (amber/red *Thermal* in the dashboard, "phone is hot" on the phone) | Screen off, a fan, no direct sun, no case, *Performance mode (HTP)* = balanced, or 30 fps (9.4). |
-| **Model on the CPU** (`[cpu]`, *"CPU fallback: ..."* on the phone) | Snapdragon 888 / 778G / 7 Gen 4: run `kifive-hub models quantize rtmw-m-256` on the hub and keep *Quantized (a16w8) variant* on *Auto*. Other errors: see Settings > Model (*running: ...*) and `adb logcat -s kifive.ort onnxruntime`; serve only models made by `kifive-hub models fetch`; `android/README.md` has a QNN troubleshooting list. |
-| Model download fails on the phone | Fetch the model on the hub first (`kifive-hub models list` shows what the hub has). |
+| **Model on the CPU** (`[cpu]`, *"CPU fallback: ..."* on the phone) | Snapdragon 888 / 778G / 7 Gen 4: run `kifive-hub models quantize rtmw-m-256` (or the model you use) on the hub and keep *Quantized (a16w8) variant* on *Auto*; the dashboard's Phones table then stops warning *"needs the a16w8 model ..."*. Other errors: the phone's warning in the Phones table (*"model ... (runs on the CPU): ..."*), Settings > Model (*running: ...*) and `adb logcat -s kifive.ort onnxruntime`; serve only models made by `kifive-hub models fetch`; `android/README.md` has a QNN troubleshooting list. |
+| Model download fails on the phone | Fetch the model on the hub first (`kifive-hub models list` shows what the hub has; the Phones card warns *"model ... is not in the hub's model store"* with the command). |
+| Real phones show *not calibrated* after trying the simulator | `kifive-hub sim --install-gt` replaced the calibration in use: press *Revert* (or restart the hub). After `--save-gt`, load the rig's calibration from the backups (section 8.4). |
 | **Live Link subject missing** | Source status `Waiting for data on 0.0.0.0:39600`: hub not running, Live Link output disabled, wrong host/port, or firewall (Unreal on another PC). `Socket error: cannot bind`: another program or a second KiFive source uses the port. `Connected, waiting for frames`: the hub is not tracking (no calibration, phones not in Track/Preview, nobody in view). The subject name on the Live Link Pose node must match (`KiFive` / `KiFive_Face`). See `unreal/KiFiveLiveLink/README.md` for more. |
+| Character stays in its reference pose in the editor although the subject is green | The level's Animation Blueprints run only in Play / Simulate, or with *Update Animation in Editor* ticked on the Skeletal Mesh component (10.4). |
+| Unreal: the KiFive modules *could not be compiled* | Build the project in Visual Studio 2022 (*Development Editor*) to see the errors (10.1). |
 | Character faces the wrong way / twisted in Unreal | Set *Target Facing* on the retarget asset; check the Bone Map. |
 | Dashboard: *"recording ... stopped: ..."* | The recording hit a write error (disk full, drive removed); tracking continued. |
 | Hub log: *"nothing received for ... s while phones are online: re-creating the UDP endpoint"* | Harmless when all phones stopped at once. If it repeats while phones stream, check the network. |

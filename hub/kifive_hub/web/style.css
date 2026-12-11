@@ -125,6 +125,12 @@ button.tiny.on { border-color: #2d6a4a; color: var(--ok); }
 .hint { color: var(--warn); font-size: 11px; white-space: normal; }
 .pw { font-size: 11px; white-space: normal; max-width: 380px; }
 .pw.info { color: var(--accent); }
+#model-warnings .pw { max-width: none; margin: 2px 0; }
+#model-row .lbl { width: auto; }
+#model-row select { max-width: 360px; }
+#model-note { white-space: normal; flex: 1 1 320px; }
+select.pm { max-width: 170px; font-size: 11px; padding: 2px 4px; }
+#calib-files { max-width: 100%; min-width: 0; flex: 1 1 200px; }
 .confirm { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--warn); border-radius: 6px; font-size: 12px; }
 .confirm .text { white-space: pre-wrap; color: var(--warn); }
 .msg { margin-top: 8px; font-size: 12px; white-space: pre-wrap; }

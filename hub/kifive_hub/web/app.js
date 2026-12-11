@@ -76,6 +76,7 @@ function onStatus(s) {
   renderRecording(s.recording, s.recording_error);
   renderEngine(s.engine);
   renderOutputs(s.outputs);
+  renderModels(s.models);
   renderPhones(s.phones);
   renderPreviews(s.phones);
   renderCalibration(s.wizard, s.calibration, s.phones);
@@ -194,7 +195,11 @@ function phoneRow(p) {
   const bat = p.battery_pct == null ? "-" : `${fmt(p.battery_pct, 0, "%")}${p.charging ? " +" : ""} ${p.battery_temp_c == null ? "" : fmt(p.battery_temp_c, 0, "&deg;C")}`;
   const lat = p.latency_ms || {};
   const cal = { ok: pill("calibrated", "ok"), missing: pill("not calibrated", "warn"), size_mismatch: pill("needs calibration", "bad") }[p.calibration] || "";
-  const model = p.model && p.model.id ? `${esc(p.model.id)} <span class="muted">${esc(p.model.backend || "")}</span>` : "-";
+  const m = p.model || {};
+  const running = m.id ? `${esc(m.id)} <span class="muted">${esc(m.backend || "")}${m.precision && m.precision !== "fp32" ? " " + esc(m.precision) : ""}${m.loaded === false ? " not loaded" : ""}</span>` : "-";
+  const model = `<select class="pm" data-pm title="Model of this phone (overrides the model of all phones; kept in dashboard.json)">` +
+    modelOptions(models ? models.choices : [], p.model_override || "", ["", `all phones (${models ? models.model_id : "?"})`]) +
+    `</select><div class="small">running: ${running}</div>`;
   const age = p.last_frame_age_ms == null ? "-" : p.last_frame_age_ms > 10000 ? ">10 s" : fmt(p.last_frame_age_ms, 0, " ms");
   const cam = p.camera || {};
   const id = esc(p.device_id);
@@ -229,12 +234,51 @@ function phoneRow(p) {
   };
 }
 
+// ------------------------------------------------------------------------------- models
+// status.models: the models in the hub's store (choices, with a label noting a16w8 variants and
+// models of another keypoint layout, which cannot be chosen), the model of all phones, warnings.
+let models = null;
+
+function modelOptions(choices, selected, first = null) {
+  const opt = (value, label, title = "", disabled = false) =>
+    `<option value="${esc(value)}"${value === selected ? " selected" : ""}${disabled ? " disabled" : ""}${title ? ` title="${esc(title)}"` : ""}>${esc(label)}</option>`;
+  return (first ? opt(first[0], first[1]) : "") + choices.map((c) => opt(c.id, c.label, c.name || "", !c.usable)).join("");
+}
+
+function renderModels(m) {
+  if (!m) return;
+  models = m;
+  const sel = $("model-all");
+  const html = modelOptions(m.choices, m.model_id);
+  if (sel._html !== html) { sel.innerHTML = html; sel._html = html; }
+  const warns = (m.warnings || []).map((w) => `<div class="pw ${esc(w.level)}">${esc(w.text)}</div>`).join("");
+  const box = $("model-warnings");
+  if (box._html !== warns) { box.innerHTML = warns; box._html = warns; }
+}
+
+$("model-all").addEventListener("change", async (ev) => {
+  const sel = ev.target;
+  const r = await run("set_model", { model_id: sel.value },
+    (r) => `model of all phones: ${r.model_id}${r.warning ? " - " + r.warning : ""}`);
+  if (!r.ok) { sel._html = null; renderModels(models); }
+});
+
 function renderPhones(phones) {
   syncRows($("phones"), phones.map(phoneRow));
   $("phones-empty").classList.toggle("hidden", phones.length > 0);
   const online = phones.filter((p) => p.online).length;
   $("phones-summary").textContent = phones.length ? `${online} online / ${phones.length}` : "";
 }
+
+$("phones").addEventListener("change", async (ev) => {
+  const sel = ev.target.closest("select[data-pm]"); if (!sel) return;
+  const tr = sel.closest("tr"), id = tr.dataset.key;
+  const name = (lastStatus.phones.find((p) => p.device_id === id) || {}).name || id;
+  // "" removes the phone's own model: it gets the model of all phones again
+  const r = await run("set_phone_config", { device_id: id, model_id: sel.value },
+    (r) => `${name}: ${sel.value || "model of all phones"}${r.warning ? " - " + r.warning : ""}`);
+  if (!r.ok) { sel.closest("td")._html = null; renderPhones(lastStatus.phones); }
+});
 
 $("phones").addEventListener("click", async (ev) => {
   const btn = ev.target.closest("button[data-pa]"); if (!btn) return;
@@ -402,11 +446,54 @@ function renderCalibration(wz, inUse, phones) {
   if (wz.error) msg.push(`last error: ${wz.error}`);
   $("calib-msg").textContent = msg.join("\n");
   if (inUse) {
+    const saved = inUse.source === "file" ? "saved"
+      : inUse.source === "loaded" ? `NOT saved (loaded from ${inUse.loaded_from})`
+      : inUse.source === "uploaded" ? "NOT saved (sent by kifive-hub sim --install-gt or the API; Revert reloads the saved file)"
+      : "NOT saved";
     $("calib-inuse").textContent = inUse.calibrated
-      ? `in use: ${inUse.cameras.length} cameras, world ${inUse.world.method}, ${inUse.source === "file" ? "saved" : "NOT saved"}${inUse.saved_path ? "\n" + inUse.saved_path : ""}`
+      ? `in use: ${inUse.cameras.length} cameras, world ${inUse.world.method}, ${saved}${inUse.saved_path ? "\n" + inUse.saved_path : ""}`
       : "no calibration in use" + (inUse.error ? ` (${inUse.error})` : "");
   }
+  $("calib-load").disabled = !!wz.busy || !calibFiles.some((f) => !f.error);
 }
+
+// calibration.json and its backups (GET /api/calibration/files), for the Load control
+let calibFiles = [];
+
+async function loadCalibFiles() {
+  try {
+    const r = await (await fetch("/api/calibration/files")).json();
+    calibFiles = r.files || [];
+  } catch (e) { return; /* hub restarting */ }
+  const sel = $("calib-files");
+  const html = calibFiles.length ? calibFiles.map((f) => {
+    const t = f.created || f.modified;
+    const when = t ? new Date(t).toLocaleString() : "unknown time";
+    const label = `${f.kind === "current" ? f.name : "backup"}: ` + (f.error ? `unreadable (${f.error})`
+      : `${f.cameras} camera${f.cameras === 1 ? "" : "s"}, saved ${when}${f.world ? ", world " + f.world : ""}`);
+    return `<option value="${esc(f.name)}" title="${esc(f.name)}"${f.error ? " disabled" : ""}>${esc(label)}</option>`;
+  }).join("") : `<option value="">no saved calibration</option>`;
+  if (sel._html !== html) {
+    const keep = sel.value;
+    sel.innerHTML = html; sel._html = html;
+    if (calibFiles.some((f) => f.name === keep && !f.error)) sel.value = keep;
+  }
+  $("calib-load").disabled = !calibFiles.some((f) => !f.error) || !!(lastStatus && lastStatus.wizard && lastStatus.wizard.busy);
+}
+
+$("calib-load").addEventListener("click", async () => {
+  const name = $("calib-files").value;
+  const f = calibFiles.find((x) => x.name === name);
+  if (!f || f.error) return;
+  if (!confirm(`Use ${name} now?\nThe frames captured in the calibration wizard are discarded. ` +
+    (f.kind === "current" ? "" : "It is not saved: Save & use makes it the hub's calibration file."))) return;
+  const btn = $("calib-load");
+  btn.disabled = true;
+  try {
+    await run("calibration", { action: "load", file: name },
+      (r) => `loaded ${name}: ${r.cameras.length} cameras${f.kind === "current" ? "" : " (not saved)"}`);
+  } finally { btn.disabled = false; loadCalibFiles(); }
+});
 
 // An extrinsics result the hub did not apply (it would drop phones of the calibration in use, or
 // replace its floor world by a provisional one): show what changes and let the operator apply it.
@@ -444,7 +531,10 @@ $("calib-card").addEventListener("click", async (ev) => {
       if (action === "save") return `saved ${r.path}`;
       return `${action}: ok`;
     });
-  } finally { btn.disabled = false; }
+  } finally {
+    btn.disabled = false;
+    if (action === "save") loadCalibFiles();
+  }
 });
 
 // ------------------------------------------------------------------------------- pose + curves
@@ -507,6 +597,7 @@ async function loadRecordings() {
 
 connect();
 loadRecordings();
-setInterval(loadRecordings, 15000);
+loadCalibFiles();
+setInterval(() => { loadRecordings(); loadCalibFiles(); }, 15000);
 window.addEventListener("resize", () => { for (const t of tiles.values()) drawTile(t); });
 $("opt-upright").addEventListener("change", (e) => { upright = e.target.checked; for (const t of tiles.values()) t.seq = -1; });

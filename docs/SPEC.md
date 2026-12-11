@@ -43,7 +43,10 @@ unreal/KiFiveLiveLink/   UE 5.5+ plugin. Source/KiFiveLiveLink (runtime module),
   ThirdParty-free pure C++ core in Source/KiFiveLiveLink/Private/Core/ (no UE
   headers) so wire parsing and retarget math compile and unit-test with g++ outside UE.
   Tests/            g++ test harness for the pure C++ core (make / cmake).
-protocol/testvectors/   Golden binary packets shared by the Python, Kotlin and C++ tests.
+protocol/testvectors/   Golden binary packets shared by the Python, Kotlin and C++ tests, written
+                    straight from this spec by generate.py; calib_slots.json (4.5a), written
+                    by generate_calib_slots.py from the hub's Python reference phone;
+                    pose2d/ fixtures of the phone pipeline (4.7).
 docs/               SPEC.md (this file), SETUP.md (user guide), hub-interfaces.md (hub module
                     seams), research notes.
 README.md           overview, quick start with the simulator, test commands.
@@ -254,10 +257,12 @@ CONFIG (full desired state; any key may be absent or null = keep the phone's cur
 | `track` | for every processed camera frame | preview JPEGs if `preview_interval_ms` > 0 |
 | `calibrate` | none (no model) | full-size `calib` JPEGs on the hub-time slot grid (4.5a) |
 
-`model_id` (from `[phones]` or a per-phone override) must name a model whose `layout_id` equals
-`hub.layout_id`. The hub refuses other catalogue models when it loads hub.toml and in
-`set_phone_config`. FRAMEs of another layout are dropped and the dashboard shows a warning for that
-phone.
+`model_id` (from `[phones]` or a per-phone override, or chosen in the dashboard: section 5
+`set_model` / `set_phone_config`) must name a model whose `layout_id` equals `hub.layout_id`. The
+hub refuses catalogue models of another layout when it loads hub.toml, skips (with a log warning)
+such a model kept in `dashboard.json`, and accepts in `set_model` / `set_phone_config` only a model
+of its model store or of the catalogue with the hub's layout. FRAMEs of another layout are dropped
+and the dashboard shows a warning for that phone.
 
 The hub answers every HELLO with CONFIG, sends CONFIG on change, and re-sends it every
 `config_resend_s` (2 s) while a phone's reported `state` differs from the desired mode. A phone
@@ -289,14 +294,32 @@ The phone estimates hub time from the pings alone: `off_ns = min over the last 6
 hub). In calibrate mode it uploads at most one JPEG per slot `k = floor(hub_est(t_eff) / I + 0.5)`
 (I = `calib_interval_ms` in ns, `t_eff = capture_ts + exposure/2 + skew/2`, integer ns; exact
 integer form `floorDiv(2*hub_est + I, 2*I)`): the first frame of slot k with
-`2 * |hub_est(t_eff) - k*I| <= frame_period` (frame_period = 1e9 / camera fps, integer ns). Only a
-slot newer than the last one used or skipped is taken, unless it is more than 2 s older (the hub
-clock went back, e.g. the hub PC restarted: the sequence restarts). A slot whose upload cannot
-start (uploader busy) is skipped, never queued. The upload carries `X-KF-Slot: k` (decimal int64).
-Before the first ping the phone uses a free-running timer of I and sends no `X-KF-Slot`. The
-Android app (`CalibSlotPicker`, `HubTimeEstimator`) and the Python reference phone
+`2 * |hub_est(t_eff) - k*I| <= frame_period` (integer ns). Only a slot newer than the last one used
+or skipped is taken, unless it is more than 2 s older (the hub clock went back, e.g. the hub PC
+restarted: the sequence restarts). A slot whose upload cannot start (uploader busy, or backing off,
+below) is skipped, never queued. The upload carries `X-KF-Slot: k` (decimal int64). Before the
+first ping the phone uses a free-running timer of I and sends no `X-KF-Slot`. The Android app
+(`CalibSlotPicker`, `HubTimeEstimator`) and the Python reference phone
 (`kifive_hub.net.phone.PhoneClient.calib_slot`, used by `kifive-hub sim` and `virtual-phone`)
-implement the same integer arithmetic, pinned by `protocol/testvectors/calib_slots.json`.
+implement the same integer arithmetic, pinned by `protocol/testvectors/calib_slots.json`. Unlike
+the spec-derived vectors of `generate.py`, that file is written by
+`protocol/testvectors/generate_calib_slots.py` from the Python reference phone (run it with the
+hub installed); `hub/tests/test_calib_slots.py` and the Android `CalibSlotVectorsTest` replay it.
+
+`frame_period`: the Android app measures it (`FrameIntervalEstimator`): the median of the last 15
+intervals between the `SENSOR_TIMESTAMP`s of consecutive capture results (every sensor frame,
+also those the processing mailbox drops), ignoring intervals <= 0 or > 1 s, clamped to
+1/240 ... 1/5 s; until 5 intervals are in, and after each new capture session, `1e9 / camera fps`
+(configured fps, clamped the same way). So a camera that auto exposure slows down in low light
+still gets a frame into every slot. The Python reference phones use `1e9 / fps`: the simulator's
+cameras run at exactly that rate, `virtual-phone` takes the fps the video file or webcam reports.
+
+Upload backoff (Android, calibration and preview uploads; snapshots are exempt and not counted):
+an upload that fails (HTTP error such as 409, network or encoding error) is dropped, never
+retried. After 3 failures in a row the next upload starts no sooner than 2 s after the last
+failure, then 4 s, 8 s and at most 10 s (doubling per further failure). A successful upload, a mode
+change or another upload URL (hub) ends the backoff. The status panel shows e.g. `uploads backing
+off: 5 failed in a row, one try per 8 s, next in 3 s`.
 
 ### 4.6 BEACON JSON
 
@@ -318,7 +341,8 @@ name every 5 s.
    (with AWB); if the converged exposure is longer than 1/250 s the app switches to a manual
    1/250 s exposure with the ISO raised to keep the brightness (needs MANUAL_SENSOR, else a plain
    AE lock). The locked focus distance is remembered and re-applied on every start, so the
-   calibration stays valid.
+   calibration stays valid. The real frame period, which auto exposure can make longer than the
+   configured fps implies, is measured from the capture results' `SENSOR_TIMESTAMP`s (4.5a).
 2. **Upright rotation** `theta` (degrees, clockwise rotation that makes the person upright in the
    crop, same sense as `SENSOR_ORIENTATION`: a back camera with orientation 90 on a phone held
    upright in portrait gives `theta = 90`): from the gravity vector projected into the sensor
@@ -372,30 +396,43 @@ The model catalogue supplies everything model-specific (input size, mean/std, la
 |---|---|
 | `GET /` | dashboard (static files from `kifive_hub/web/`, assets under `/static/`) |
 | `GET /ws` | WebSocket. The server sends `{"type":"hello",...}` (skeleton for the 3D view), then `{"type":"status",...}` at `web.status_hz` (4 Hz) and `{"type":"pose",...}` at `web.pose_hz` (30 Hz). The client sends `{"type":"command","id":n,"cmd":...}` and gets `{"type":"result","id":n,"cmd":...,"ok":...}`; `{"type":"ping"}` is answered with `{"type":"pong"}`. |
-| `POST /api/phones/{device_id}/frame` | JPEG upload. Headers `X-KF-Timestamp` (capture_ts_ns, phone clock, start of exposure), `X-KF-Exposure` (ns), `X-KF-Skew` (ns), `X-KF-Seq`, `X-KF-Kind` (`calib` \| `preview` \| `snapshot`), optional `X-KF-Slot` (calib only: hub-time slot k of 4.5a, decimal int64; absent before the phone's first SYNC_PING). Body `image/jpeg`, raw sensor orientation, full camera resolution for `calib`/`snapshot`. 204 on success. 400 for a malformed `X-KF-*` header or a body that is not a JPEG. For `calib`: 409 "phone clock not synchronised yet" before the phone's clock model is ready (send HELLO and answer SYNC_PING first), and 409 "capture timestamps do not match the hub clock" when the capture time mapped to hub time is more than 100 ms in the future or more than 10 s in the past, or the phone recently sent FRAMEs with impossible capture times (section 2.2). Phones skip a refused upload (no retry). |
+| `POST /api/phones/{device_id}/frame` | JPEG upload. Headers `X-KF-Timestamp` (capture_ts_ns, phone clock, start of exposure), `X-KF-Exposure` (ns), `X-KF-Skew` (ns), `X-KF-Seq`, `X-KF-Kind` (`calib` \| `preview` \| `snapshot`), optional `X-KF-Slot` (calib only: hub-time slot k of 4.5a, decimal int64; absent before the phone's first SYNC_PING). Body `image/jpeg`, raw sensor orientation, full camera resolution for `calib`/`snapshot`. 204 on success. 400 for a malformed `X-KF-*` header (also an `X-KF-Slot` that is not a decimal integer in the int64 range, for any kind: the upload is refused, not taken without a slot), an unknown `X-KF-Kind` or a body that is not a JPEG. For `calib`: 409 "phone clock not synchronised yet" before the phone's clock model is ready (send HELLO and answer SYNC_PING first), and 409 "capture timestamps do not match the hub clock" when the capture time mapped to hub time is more than 100 ms in the future or more than 10 s in the past, or the phone recently sent FRAMEs with impossible capture times (section 2.2). Phones skip a refused upload (no retry); the Android app slows its uploads down after 3 failures in a row (4.5a). |
 | `GET /api/phones/{device_id}/preview.jpg` | latest JPEG of a phone (preview, calibration or snapshot) |
-| `GET /api/state` | full hub state JSON (the WebSocket `status` message: hub, phones, engine, outputs, calibration, wizard, recording) |
+| `GET /api/state` | full hub state JSON (the WebSocket `status` message: hub, phones, engine, outputs, calibration, models, wizard, recording) |
 | `GET /api/skeleton` | bones, parents, keypoint names and overlay edges (the WebSocket `hello`) |
 | `POST /api/command` | the WebSocket commands as JSON (`{"cmd": ...}`); 200 when `ok`, else 400 |
 | `GET /api/calibration` | wizard progress (`CalibrationSession.status()`, `busy`) + the calibration in use (`in_use`) |
-| `POST /api/calibration/{action}` | wizard actions (section 9), JSON body with the arguments: `step` (`{"step": "intrinsics" \| "extrinsics" \| "floor" \| "idle"}`; also switches the phones to calibrate mode unless `"set_mode": false`), `intrinsics` (`device_id` optional), `extrinsics` (`ref_device`, `refine_intrinsics` optional), `floor` (from the board), `feet` (floor from feet, `duration_s`), `refine` (keypoint refinement, `duration_s`), `cancel_capture`, `apply` (use the computed result), `save`, `revert` (reload calibration.json), `reset` (`step` optional), `load` (`{"calibration": {...}, "save": bool}`: install a calibration document) |
+| `POST /api/calibration/{action}` | wizard actions (section 9), JSON body with the arguments: `step` (`{"step": "intrinsics" \| "extrinsics" \| "floor" \| "idle"}`; also switches the phones to calibrate mode unless `"set_mode": false`), `intrinsics` (`device_id` optional), `extrinsics` (`ref_device`, `refine_intrinsics` optional), `floor` (from the board), `feet` (floor from feet, `duration_s`), `refine` (keypoint refinement, `duration_s`), `cancel_capture`, `apply` (use the computed result), `save`, `revert` (reload calibration.json), `reset` (`step` optional), `load` (install a calibration and use it at once: `{"calibration": {...}}`, a calibration document, e.g. the simulator's ground truth, or `{"file": name}`, a name from `GET /api/calibration/files`: `calibration.json` or `calibration_backups/<backup file name>`, any other name is refused (400); optional `"save": true` also writes it as calibration.json, backing up the old file; refused while a wizard compute runs; loading `calibration.json` itself is a revert; the reply has `cameras`, `saved`, `file`) |
 | `GET /api/calibration/overlay/{device_id}` | ChArUco corners of a phone's latest detection |
 | `GET /api/calibration/file` | the calibration in use as `calibration.json` (404 when none) |
+| `GET /api/calibration/files` | `{"path", "files": [...]}`: `calibration.json` first, then its backups newest first; per file `name` (for `load`), `kind` (`current` \| `backup`), `created` (the document's save time), `modified`, `bytes`, `cameras`, `device_ids`, `names`, `world` (method), `error` (a file that does not load) |
 | `GET /api/recordings` | `.kfrec` files in the recordings directory |
 | `GET /api/config` | effective configuration (read only) |
 | `GET /models/index.json` | model catalogue (5.2) of models present on the hub |
 | `GET /models/{model_id}/{file}` | model files (`pose.onnx`, `det.onnx`, `meta.json`) |
 
 `GET /api/state` per phone: the HELLO/STATUS fields (values of the wrong JSON type are reported as
-null), clock and link statistics, `warnings` (`[{"level": "bad" | "warn" | "info", "text"}]`:
-impossible capture timestamps, model layout != hub layout, camera timestamp source UNKNOWN
-(converted or not), not calibrated / resolution changed), `fusion` (the engine's per-phone
-statistics, `FusionEngine.device_stats()`: frames, wrong_layout, layout_id, layout_ok, bad_time,
+null; `model` with `id`, `layout_id`, `backend`, `loaded`, `precision`, `error`), clock and link
+statistics, `warnings` (`[{"level": "bad" | "warn" | "info", "text"}]`: impossible capture
+timestamps, model layout != hub layout, camera timestamp source UNKNOWN (converted or not), not
+calibrated / resolution changed, the phone needs the a16w8 variant of its model and the hub does not
+have it (its STATUS `soc` has no fp16 on the NPU, or its fp32 model fell back to the CPU), a model
+error the phone reports in `model.error`), `fusion` (the engine's per-phone statistics,
+`FusionEngine.device_stats()`: frames, wrong_layout, layout_id, layout_ok, bad_time,
 bad_time_recent, uncalibrated, in_calibration, image_size, image_size_ok, latency_p90_ms,
-delay_need_ms, fps, age_ms, contributing) and `ts_converted` (the latest FRAME had TS_CONVERTED).
-Top level: `recording_error` (a recording that stopped on a write error); output stats include
-`resolved` and `resolve_error` (sections 10, 11); `wizard.last` holds the last wizard compute
-result.
+delay_need_ms, fps, age_ms, contributing), `ts_converted` (the latest FRAME had TS_CONVERTED),
+`model_override` (the phone's own model choice, or null) and `model_wanted` (the model its CONFIG
+names). Top level: `models` (`model_id` of all phones, `layout_id`, `store` = the model store
+directory, `choices` = the models in the store plus configured models that are not in it, each
+with `id`, `name`, `layout_id`, `precision`, `base_id`, `local`, `usable` (the hub's layout),
+`label`; `warnings`: configured models (all phones or per phone) that are not in the store or have
+another layout, with the `kifive-hub models fetch` / `quantize` command that fixes it; the store is
+re-read every 5 s and each warning is also logged once); `calibration` (the calibration in use:
+`source` = `file` (saved as calibration.json), `wizard` (computed, not saved), `loaded` (a file
+loaded by name, `loaded_from`) or `uploaded` (a document, e.g. `kifive-hub sim --install-gt`),
+`saved_path`, cameras, world); `recording_error` (a recording that stopped on a write error);
+output stats include `resolved` and `resolve_error` (sections 10, 11); `wizard.last` holds the
+last wizard compute result.
 
 **Commands** (`POST /api/command` or WebSocket; every reply has `ok` and, on failure, `error`):
 
@@ -403,7 +440,8 @@ result.
 |---|---|---|
 | `set_mode` | `mode`, optional `device_id` | phone mode for all phones (or one phone) |
 | `phone` | `device_id`, `action` (a 4.4 COMMAND), `name` for `set_name` | send a COMMAND; `set_name` is also stored in `dashboard.json` |
-| `set_phone_config` | `device_id` + any of `model_id`, `width`, `height`, `fps`, `preview_interval_ms`, `calib_interval_ms` | per-phone CONFIG override; every value is validated before anything is stored: width/height 64-8192, fps 1-240, calib_interval_ms 10-60000, preview_interval_ms 0-60000, integers only, `model_id` of the hub's layout |
+| `set_model` | `model_id` | the model of all phones (`[phones] model_id`): a well-formed id of a model in the hub's model store or in the catalogue whose layout is `hub.layout_id` (a store model of another layout is refused with "set hub.layout_id = N (and restart the hub)"); a catalogue model that is not in the store yet is accepted with a `warning` naming the `kifive-hub models fetch` / `quantize` command. Sends CONFIG to every phone; reply `model_id`, `phones` (CONFIGs sent) |
+| `set_phone_config` | `device_id` + any of `model_id`, `width`, `height`, `fps`, `preview_interval_ms`, `calib_interval_ms` | per-phone CONFIG override; every value is validated before anything is stored: width/height 64-8192, fps 1-240, calib_interval_ms 10-60000, preview_interval_ms 0-60000, integers only, `model_id` as for `set_model` (with its `warning`); an empty string removes that override (the phone gets the global value again). Reply `overrides` (the phone's overrides now), `sent` |
 | `forget_phone` | `device_id` | remove a phone from the registry |
 | `set_output` | `output` (`livelink` \| `vmc`) + any of `enabled`, `host`, `port`, `subject`, `face_subject` (Live Link), `vrm0`, `perfect_sync`, `send_upper_chest` (VMC) | the host of an enabled output must resolve to an IPv4 address within 3 s, else nothing is stored |
 | `set_delay` | `ms`: finite number (clamped to [0, 1000]) or null / `"auto"` | fixed or adaptive output delay (7.2) |
@@ -416,8 +454,11 @@ result.
 | `state` | | the state JSON |
 
 Other values are refused (`ok: false`). Settings changed this way (output targets, delay, filter
-strength, proportions mode, phone names) are stored in `<data_dir>/dashboard.json` and override
-`hub.toml`.
+strength, proportions mode, phone names, the model of all phones (`model_id`) and the per-phone
+CONFIG overrides of `set_phone_config` (`phone_config`: `{device_id: {key: value}}`, null = override
+removed)) are stored in `<data_dir>/dashboard.json` and override `hub.toml` (including its
+`[phones.overrides]`) at the next start; a stored value that is not valid any more (e.g. a model of
+another layout after `hub.layout_id` changed) is skipped with a log warning.
 
 **Cross-site protection.** The API has no authentication (trusted LAN), but a web page in the
 operator's browser must not drive it. Every POST and the `/ws` upgrade is refused with 403 when it
@@ -751,7 +792,9 @@ Steps (dashboard wizard; the same session code runs offline on saved frames):
    `<data_dir>/calibration_backups/calibration-<UTC time>.json` (the last 20 are kept). Every
    successful compute step is applied to the engine at once ("live" result, except `needs_confirm`);
    *Revert* reloads calibration.json. Save is refused while recomputed intrinsics are not in the
-   result.
+   result. The dashboard's *Load* control installs calibration.json or one of its backups
+   (`load` with `file`, section 5) without saving it; *Save & use* then makes it calibration.json.
+   Installing a calibration (load, revert) starts a new wizard session, discarding captured frames.
 
 Offline: with `calibration.record_frames = true` the hub keeps every calibration upload under
 `<data_dir>/calib_frames/<time>/` in the layout `kifive-hub calibrate --frames DIR` reads:
@@ -835,7 +878,8 @@ resolve within 3 s. This applies to the VMC target (section 11) as well.
 ## 11. VMC output (optional)
 
 OSC 1.0 to `host:39539` at the output rate. **Every numeric argument is float32 (`f`)**
-(receivers drop or zero non-float args), and each frame is sent in this order, packed into
+(receivers drop or zero non-float args), except the single int32 (`i`) argument of `/VMC/Ext/OK`
+(type tags `,i`, as the VMC protocol defines it), and each frame is sent in this order, packed into
 bundles (timetag 1 = immediately) of at most 1400 bytes per datagram: `/VMC/Ext/Root/Pos "root" p q`
 (identity at the origin), one `/VMC/Ext/Bone/Pos <HumanBodyBone> px py pz qx qy qz qw` per mapped
 bone (Hips first, parents before children), then `/VMC/Ext/Blend/Val <name> v` for every blend
@@ -884,14 +928,14 @@ Proximal/Intermediate/Distal (Left*/Right* prefixes). Details in `docs/research/
 | `net/http.py` | aiohttp app: dashboard, WS, uploads, models, API, cross-site guard |
 | `net/phone.py` | Python reference phone (`PhoneClient`: KFV1, clock-sync answers, hub-time slots, JPEG uploads), network delay/loss model, beacon discovery |
 | `calibration/` | `board.py` (printable board, presets, `kifive-hub board`), `detect.py`, `intrinsics.py`, `extrinsics.py`, `world.py`, `refine.py`, `store.py` (calibration.json), `session.py` (wizard state), `offline.py` (`kifive-hub calibrate`), `cvcompat.py` (OpenCV 4.x/5.x differences), `geometry.py`, `synth.py` (rendered board views), `blas.py` (BLAS thread limit) |
-| `models.py` | catalogue, fetch (download, extract, make shapes static, verify), serve, `kifive-hub models` |
+| `models.py` | catalogue, fetch (download, extract, make shapes static, verify), serve, `kifive-hub models`; model ids and variants, the SoCs whose NPU needs a16w8 (the Android app's list, checked by a test) |
 | `quantize.py` | a16w8 QDQ variants for the phone NPU (`kifive-hub models quantize`, 5.2) |
 | `pose2d.py` | Python reference of the phone pipeline (4.7) on onnxruntime; powers `virtual-phone`, the quantizer's calibration crops and test fixtures |
-| `sim.py` | synthetic actor + synthetic phones (UDP + JPEG uploads with rendered ChArUco), `kifive-hub sim` |
+| `sim.py` | synthetic actor + synthetic phones (UDP + JPEG uploads with rendered ChArUco), `kifive-hub sim` (`--install-gt`: `load` of the true calibration without saving it; `--save-gt`: with `"save": true`) |
 | `virtual_phone.py` | webcam / video file as a phone (`kifive-hub virtual-phone`) |
 | `recorder.py` | record/replay incoming packets (`.kfrec`). Record `t_ns` = hub clock. The header has `settings` ({filter_strength, delay_ms, proportions_mode}) and `clocks` ({device_id: [[t_hub_send, t_phone_recv, t_phone_send, t_hub_recv], ...]}, the accepted pongs behind each phone's clock model at the start). Event records include `{"event": "settings", ...}` whenever a dashboard engine setting changes, and the engine actions (capture_proportions, neutral_face, reset_engine). Replay seeds the clock models from `clocks` (older files: each phone's first 10 pongs of the first 30 s), applies the settings, and resets a phone's buffers when its replayed clock model restarts. A write error ends the recording, never the phone intake. |
 | `gltf_export.py` | KiFive skeleton -> `.glb` for Unreal import |
-| `app.py`, `cli.py`, `__main__.py` | wiring (`HubApp`, the fusion tick, `Metronome`) and the `kifive-hub` CLI (`run`, `sim`, `virtual-phone`, `replay`, `board`, `models`, `export-skeleton`, `calibrate`, `config`) |
+| `app.py`, `cli.py`, `__main__.py` | wiring (`HubApp`, the fusion tick, `Metronome`, model choices and warnings, saved calibrations) and the `kifive-hub` CLI (`run`, `sim`, `virtual-phone`, `replay`, `board`, `models`, `export-skeleton`, `calibrate`, `config`) |
 | `web/` | dashboard (vanilla JS, no CDN; canvas-based 3D view) |
 
 `PoseResult` (engine output, consumed by outputs and the dashboard):

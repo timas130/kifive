@@ -193,3 +193,32 @@ def test_dashboard_settings_with_non_finite_values_load_as_defaults(tmp_path: Pa
     s.filter_strength = float("nan")
     with pytest.raises(ValueError):                      # never written again
         s.save(p)
+
+
+def test_dashboard_model_choices_overlay_hub_toml(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    a, b, c = "00000000000000aa", "00000000000000bb", "00000000000000cc"
+    p = tmp_path / "dashboard.json"
+    s = DashboardSettings(model_id="rtmw-l-256",
+                          phone_config={a: {"model_id": None, "fps": 30}, b: {"model_id": "rtmw-m-256-a16w8"},
+                                        c: {"model_id": "rtmpose-m-halpe26", "exposure": 1, "width": 10}})
+    s.save(p)
+    s2 = DashboardSettings.load(p)
+    assert s2 == s
+    cfg = config_from_dict({"phones": {"overrides": {a: {"model_id": "rtmw-l-384", "name": "Left"}}}}, tmp_path)
+    with caplog.at_level("WARNING", logger="kifive_hub.config"):
+        s2.apply_to(cfg)
+    assert cfg.phones.model_id == "rtmw-l-256"
+    # null removes the hub.toml override; invalid values (layout, range) and unknown keys are skipped
+    assert cfg.phones.overrides == {a: {"name": "Left", "fps": 30}, b: {"model_id": "rtmw-m-256-a16w8"}}
+    text = caplog.text
+    assert "layout 2" in text and "phone_config.00000000000000cc.exposure" in text and "must be in [64" in text
+    # a model of another layout than hub.layout_id is not applied
+    cfg2 = config_from_dict({"hub": {"layout_id": 2}, "phones": {"model_id": "rtmpose-m-halpe26"}}, tmp_path)
+    DashboardSettings(model_id="rtmw-l-256").apply_to(cfg2)
+    assert cfg2.phones.model_id == "rtmpose-m-halpe26"
+    # hand edits of the wrong type load as "not set"
+    p.write_text('{"model_id": 5, "phone_config": [1]}')
+    assert DashboardSettings.load(p) == DashboardSettings()
+    p.write_text('{"model_id": " ", "phone_config": {"00000000000000AA": {"fps": 24}, "x": 3}}')
+    s3 = DashboardSettings.load(p)
+    assert s3.model_id is None and s3.phone_config == {a: {"fps": 24}}

@@ -145,6 +145,11 @@ class CalibrationSession:
     def overlay(self, device_id: str) -> dict: ...    # ChArUco corners of the latest detection
     def flush(self, timeout: float | None = None) -> bool: ...
     def close(self) -> None: ...
+BACKUP_DIR_NAME = "calibration_backups"; CALIBRATION_FILE_NAME = "calibration.json"
+def saved_calibrations(path: Path) -> list[dict]: ...    # calibration.json, then its backups newest first:
+    # name, kind ("current" | "backup"), created, modified, bytes, cameras, device_ids, names, world, error
+def saved_calibration_path(path: Path, name: str) -> Path | None: ...
+    # "calibration.json" or "calibration_backups/<backup name>" -> existing file; None for any other name
 
 # calibration/offline.py: calibrate_frames_dir(...), cli_main(argv)   (`kifive-hub calibrate`)
 # calibration/board.py:   BOARD_PRESETS, board_preset(paper), write_png(), write_pdf(), cli_main(argv)   (`kifive-hub board`)
@@ -271,6 +276,10 @@ PRECISIONS = ("fp32", "a16w8"); QUANTIZED_PRECISIONS = ("a16w8",)
 def variant_id(base_id: str, precision: str = "a16w8") -> str: ...       # "<base_id>-a16w8"
 def split_variant_id(model_id: str) -> tuple[str, str]: ...             # ("rtmw-m-256", "a16w8")
 def catalog_layout_id(model_id: str) -> int | None: ...                 # layout of a catalogue model or its variant
+def is_model_id(model_id: Any) -> bool: ...                             # well-formed id: [a-z0-9][a-z0-9._-]{0,63}
+NPU_NEEDS_QUANTIZED_SOCS: frozenset[str]    # STATUS soc values without fp16 on the NPU (= Android HtpSoc list)
+def soc_needs_quantized(soc: Any) -> bool: ...
+def models_root(data_dir: Path | str) -> Path: ...     # <data_dir>/models, the hub's model store
 def fetch(model_id: str, data_dir: Path, force: bool = False, progress=None, *, cache_dir=None,
           verify: bool = True) -> Path: ...  # returns model dir with meta.json, pose.onnx, det.onnx
 def list_local(data_dir: Path) -> list[dict]: ...      # meta.json objects (variants right after their base)
@@ -313,6 +322,7 @@ last HELLO/STATUS, `ClockModel`, counters and the desired CONFIG.
   (per-phone errors isolated), `send_command(device_id, cmd)`, `forget(device_id)`. on_event kinds:
   new, online, offline, info, clock_reset (the app then calls `engine.reset_device`). stats() adds
   tap_errors, socket_errors, reopens. `Phone`: `pong_log`, `upright_deg()`, `model_layout_id()`,
+  `model_status()` (STATUS `model`: id, layout_id, backend, loaded, precision, error, typed or None),
   `camera_size()`, `intrinsics_hint()`, `distortion_hint()`, to_json() adds `ts_converted`.
   `BeaconSender`, `beacon_payload()`, `parse_beacon()`.
 * `net/phone.py` `PhoneClient` (Python reference phone): `note_ping(t_hub_send_ns, t_phone_recv_ns)`,
@@ -325,7 +335,11 @@ last HELLO/STATUS, `ClockModel`, counters and the desired CONFIG.
   `run(stop_event=None)`, `command(msg) -> dict`, `calibration_action(action, args) -> dict`,
   `handle_upload(device_id, headers, body) -> (status, message)`, `state() -> dict`,
   `tick(now_ns)`, `HubApp.tick_pacer` ('thread' on Windows, else 'asyncio'), `HubApp.spawn(coro)`,
-  `HubApp.engine_settings()`, `HubApp.recording_error`, `HubApp.calib_last`.
+  `HubApp.engine_settings()`, `HubApp.recording_error`, `HubApp.calib_last`,
+  `phone_value(device_id, key, *, warn=True)` (a phone's CONFIG value: its override, else `[phones]`),
+  `calibration_files() -> list[dict]` (`saved_calibrations`, reads files: call off the loop),
+  `models_state() -> dict` (state `models`), `model_warnings() -> list[dict]`;
+  `MODEL_SCAN_INTERVAL_S = 5.0` (model store re-read).
   `Metronome(period_ns, callback, *, spin_ns=1_000_000)` with `start(loop)` / `stop()`;
   `set_timer_resolution(fine) -> bool` (Windows `timeBeginPeriod(1)` / `timeEndPeriod(1)`).
 * `recorder.py`: `RecordingWriter(path, header, calibration)` (`.error`), `RecordingReader`,
@@ -335,9 +349,15 @@ last HELLO/STATUS, `ClockModel`, counters and the desired CONFIG.
   -> (engine, ReplayStats)`, `ReplayStats.clock_resets`.
 * `config.py`: `load_config(path=None, data_dir=None, ...)`, `HubConfig` (sections hub, network, phones, engine, outputs,
   calibration, web, recording; `data_dir`, `calibration_path`, `recordings_dir`, `snapshots_dir`,
-  `calib_frames_dir`), `DashboardSettings` (`<data_dir>/dashboard.json`),
-  `check_phone_setting(key, value, layout_id, where="")`, `PHONE_SETTING_RANGES`,
+  `calib_frames_dir`), `DashboardSettings` (`<data_dir>/dashboard.json`; `model_id`, `phone_config`
+  `{device_id: {key: value | None}}` besides the output / engine settings and `phone_names`;
+  `apply_to(cfg)` skips invalid values with a warning), `check_phone_setting(key, value, layout_id,
+  where="")`, `PHONE_SETTING_RANGES`, `PHONE_CONFIG_KEYS` (the keys `set_phone_config` accepts),
   `resolve_data_dir(cli_value=None, config_value=None)` (`--data-dir` > `$KIFIVE_DATA_DIR` >
   config `data_dir` > `~/.kifive`).
 * `sim.py` `SimConfig`: `ts_unknown: tuple[int, ...] = ()`, `ts_convert: bool = True`,
   `sleep_s: float = 10800.0` (CLI `--ts-unknown I[,I]`, `--ts-no-convert`).
+  `Simulator.install_ground_truth(save=False, timeout_s=10.0) -> dict` (`load` of the true
+  calibration; CLI `--install-gt`, `--save-gt` = `save=True`).
+* `cli.py`: `main(argv=None)`, `COMMANDS`, `replay_path(name, recordings_dir) -> Path` (`NAME`,
+  else `<recordings_dir>/NAME`, else `<recordings_dir>/NAME.kfrec`).

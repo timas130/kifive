@@ -37,3 +37,10 @@ unreal/KiFiveLiveLink/Tests/build/
 Thumbs.db
 .vscode/
 .idea/
+
+# Files the README quick start / CLI write into the working directory
+/sim-data/
+kifive_charuco_*.png
+kifive_charuco_*.pdf
+/KiFive.glb
+hub/build/

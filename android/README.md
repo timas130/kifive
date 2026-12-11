@@ -18,6 +18,8 @@ android/
       sync/HubTimeEstimator.kt  hub clock from SYNC_PINGs (min one-way offset over 64 pings)
       sync/CalibSlotPicker.kt   synchronised calibration uploads on the hub-time slot grid
       net/HubRouting.kt       which local network carries hub traffic; auto-connect / follow the hub
+      net/UploadRequest.kt    JPEG upload headers (X-KF-*, X-KF-Slot) and error text
+      net/UploadBackoff.kt    backoff of calibration / preview uploads the hub keeps refusing
       json/Json.kt            minimal JSON parser/writer (sorted keys, Python float repr)
       messages/Messages.kt    HELLO/STATUS, CONFIG, COMMAND, BEACON models, host[:port]
       layout/Layouts.kt       COCO-WholeBody-133 / Halpe-26 (identical to hub layouts.py)
@@ -35,6 +37,7 @@ android/
       camera/CameraMath.kt    Camera2 intrinsics -> OpenCV, stream rect / tap-to-focus region,
                               upright rotation from gravity, display mapping
       camera/CameraSession.kt focus / exposure locks that survive session rebuilds, reopen backoff
+      camera/FrameIntervalEstimator.kt  real frame period from consecutive sensor timestamps
     src/test/kotlin/...       JUnit 6 tests (golden vectors, pose2d fixtures, optional real model)
   app/    the Android app (package app.kifive.capture)
     src/main/kotlin/app/kifive/capture/
@@ -69,6 +72,20 @@ export ANDROID_HOME=/opt/android-sdk
 
 The APK is `app/build/outputs/apk/debug/app-debug.apk` (~130 MB: the QNN runtime ships HTP
 skel libraries for v68...v85 and the 92 MB on-device graph compiler `libQnnHtpPrepare.so`).
+
+**Windows** (PowerShell): `gradlew.bat` needs `JAVA_HOME`; Android Studio's bundled JBR works.
+`adb` is in `<sdk>\platform-tools` (Android Studio's SDK is in `%LOCALAPPDATA%\Android\Sdk`),
+which is not on `PATH`:
+
+```powershell
+cd C:\kifive\android
+$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+$env:Path += ";$env:ANDROID_HOME\platform-tools"
+.\gradlew.bat :core:test :app:assembleDebug
+```
+
+Running the `app` configuration from Android Studio needs none of this.
 
 **Real-model test** (optional): runs RTMW (+ YOLOX) through desktop ONNX Runtime on the fixture
 frame and compares with the fixture keypoints (< 1 px; in practice ~1e-4 px):
@@ -126,8 +143,18 @@ left unchanged.
 Calibration uploads: in `calibrate` mode each phone uploads at most one JPEG per hub-time slot
 `k = floor(hub_time / calib_interval + 0.5)` (hub time estimated from the SYNC_PINGs), the
 frame closest to the slot (within half a frame period), with header `X-KF-Slot: k`, so all
-phones sample the board at the same instant. A slot is skipped while the previous upload is
-still running. Before the first ping arrives a free-running timer is used (no `X-KF-Slot`).
+phones sample the board at the same instant. The frame period is measured (median of the last
+15 intervals between capture results' `SENSOR_TIMESTAMP`s, clamped to 1/240...1/5 s; the
+configured fps until 5 intervals are in), so a camera that auto exposure slows down in low light
+still gets a frame into every slot. A slot is skipped while the previous upload is still
+running. Before the first ping arrives a free-running timer is used (no `X-KF-Slot`).
+
+A refused upload (e.g. HTTP 409 "phone clock not synchronised yet" or "capture timestamps do not
+match the hub clock") is dropped, never retried, and shown in the status panel (`upload: HTTP
+409: ...`). After 3 failed calibration / preview uploads in a row the phone backs off: the next
+attempt waits 2 s after the last failure, then 4, 8 and at most 10 s (the status panel shows
+`uploads backing off: N failed in a row, ...`). A successful upload, a mode change or another
+hub ends the backoff. Snapshots are always sent.
 
 Network: while a hub is targeted, the app binds its traffic to the Wi-Fi (or Ethernet) network
 the hub is on (a studio router without internet otherwise loses to mobile data, which Android
@@ -146,10 +173,14 @@ The phone needs a model directory with `meta.json` (SPEC 5.2), `pose.onnx` and `
 * **From the hub** (normal case): when a model is requested (CONFIG `model_id` or Settings) and
   not on the phone, it is downloaded from `GET {http_base}/models/index.json` and
   `/models/<id>/<file>` into `filesDir/models/<id>/`, sha256-checked while streaming.
-* **With adb**: push a hub model directory (the directory name is not important, `meta.json`
-  is):
+* **With adb**: push a hub model directory from the hub's data dir (`~/.kifive` by default,
+  `%USERPROFILE%\.kifive` on Windows, or `--data-dir` / `KIFIVE_DATA_DIR`); the directory name
+  is not important, `meta.json` is:
   ```bash
-  adb push ~/kifive-data/models/rtmw-m-256 /sdcard/Android/data/app.kifive.capture/files/models/
+  adb push ~/.kifive/models/rtmw-m-256 /sdcard/Android/data/app.kifive.capture/files/models/
+  ```
+  ```powershell
+  adb push "$env:USERPROFILE\.kifive\models\rtmw-m-256" /sdcard/Android/data/app.kifive.capture/files/models/
   ```
   The files are sha256-verified once against `meta.json` before the first load.
 * **Quantized variants**: SoCs without fp16 on the HTP (Snapdragon 888 / 778G = HTP v68, and the

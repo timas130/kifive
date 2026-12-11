@@ -33,7 +33,7 @@ Unreal (Live Link) and optionally to VRM tools (VMC protocol).
 | `android/` | Capture app `app.kifive.capture`: `:core` (pure JVM: protocol, image sampling, SimCC decode, tracker, timing) and `:app` (Camera2, ONNX Runtime 1.30 with the Qualcomm QNN HTP plugin EP, CPU/XNNPACK fallback, Compose UI). See `android/README.md`. | Kotlin 2.5, Gradle 9.9.4 wrapper, AGP 9.5.3 |
 | `hub/` | Python package `kifive_hub` with the `kifive-hub` CLI: `run`, `sim`, `virtual-phone`, `replay`, `board`, `models`, `export-skeleton`, `calibrate`, `config`. Dashboard at `http://<pc>:39580/`. | Python >= 3.11 |
 | `unreal/KiFiveLiveLink/` | UE 5.5+ plugin: Live Link source (runtime module), its "+ Source" panel (editor module), the *Add KiFive Live Link Source* Blueprint node and the *KiFive Humanoid Retarget Asset*. Its protocol and retarget math live in a pure C++17 core tested with CMake. See `unreal/KiFiveLiveLink/README.md`. | C++ (UBT), core: CMake |
-| `protocol/testvectors/` | Golden packets shared by the Python, Kotlin and C++ tests; `pose2d/` fixtures for the phone pipeline. | |
+| `protocol/testvectors/` | Golden packets shared by the Python, Kotlin and C++ tests (written straight from the SPEC by `generate.py`); `calib_slots.json`, the calibration upload slots, written by `generate_calib_slots.py` from the hub's Python reference phone; `pose2d/` fixtures for the phone pipeline. | |
 | `docs/SPEC.md` | The master contract: packets, coordinate frames, timing, fusion, skeleton, calibration, plugin. | |
 | `docs/SETUP.md` | Step-by-step guide for a real rig (phones, PC, router, Unreal). | |
 | `docs/hub-interfaces.md`, `docs/research/` | Hub module seams; verified API research (ONNX Runtime QNN, Camera2 + calibration, Live Link, VMC, keypoint layouts). | |
@@ -47,7 +47,10 @@ Unreal (Live Link) and optionally to VRM tools (VMC protocol).
 * **PC:** Windows (usually the PC that runs Unreal), Linux or macOS with Python 3.11 or newer
   (3.12 or 3.13 recommended), on the same network as the phones.
 * **Unreal Engine 5.5 or newer** with a C++ toolchain to build the plugin (Visual Studio 2022 on
-  Windows).
+  Windows). Without a C++ toolchain, the hub's VMC output can drive a VRM avatar through the
+  third-party VRM4U plugin, which its GitHub releases offer prebuilt per engine version: body and
+  fingers plus VRM 0 expressions or perfect-sync face curves, without Live Link
+  (`docs/SETUP.md`, section 11).
 * **Network:** a dedicated 5 GHz or 6 GHz Wi-Fi router; no internet connection is needed once the
   models are downloaded.
 
@@ -63,8 +66,8 @@ python -m venv .venv
 . .venv/bin/activate                      # Windows: .venv\Scripts\activate
 pip install -e "./hub[dev]"
 
-kifive-hub run --mode track               # terminal 1: the hub; open the dashboard URL it prints
-kifive-hub sim --install-gt               # terminal 2: 3 simulated phones, already calibrated
+kifive-hub --data-dir sim-data run --mode track   # terminal 1: the hub; open the dashboard URL it prints
+kifive-hub sim --install-gt                       # terminal 2: 3 simulated phones, already calibrated
 ```
 
 Open `http://localhost:39580/`: the Phones table shows *Sim A/B/C* in `track`, the 3D view shows
@@ -74,7 +77,16 @@ Unreal, add the KiFive source (see `docs/SETUP.md`, section 10) to see the `KiFi
 dashboard header. To try the calibration wizard instead, run `kifive-hub sim` without
 `--install-gt` and follow the *Calibration* card (the simulated phones show a rendered board).
 
-Other things to try:
+`--install-gt` sends the simulator's true calibration to the running hub, which uses it until it
+restarts; the hub's `calibration.json` is not changed (*Revert* in the dashboard goes back to it).
+`--save-gt` also saves it as `calibration.json` (the previous file goes to `calibration_backups/`).
+`--data-dir sim-data` gives the simulated session its own data directory, so dashboard settings,
+recordings and anything saved stay out of a real rig's `~/.kifive`; leave it out to use the
+default. The dashboard (and the hub log) warns that the model `rtmw-m-256` is not in the hub's
+model store: real phones download their model from the hub, the simulated phones need none.
+
+Other things to try (they use the default data directory; put `--data-dir sim-data` right after
+`kifive-hub` to work in the simulator's):
 
 ```bash
 kifive-hub run --mode track --record take1   # record the raw phone data to <data dir>/recordings/take1.kfrec
@@ -93,9 +105,9 @@ The hub keeps its data (hub.toml, calibration, models, recordings) in `~/.kifive
 ## Real setup
 
 See **[docs/SETUP.md](docs/SETUP.md)**: choosing and mounting the phones, the router and the
-firewall, installing the hub on Windows, building and installing the Android app, printing the
-board, the calibration wizard, tracking, Unreal (Mannequin, MetaHuman, face curves), VMC, and
-troubleshooting.
+firewall, installing the hub on Windows, the models (and switching them), building and installing
+the Android app, printing the board, the calibration wizard (and restoring an earlier
+calibration), tracking, Unreal (Mannequin, MetaHuman, face curves), VMC, and troubleshooting.
 
 ## Tests
 
@@ -159,3 +171,6 @@ Needs real hardware and has **not** been run:
 ## License
 
 There is no LICENSE file in this repository (`hub/pyproject.toml` declares `Proprietary`).
+**[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** lists the third-party components that the
+Android app bundles and that the hub installs or downloads (libraries, the Qualcomm QNN runtime,
+the OpenMMLab models and their training data), with their licences.

@@ -352,6 +352,7 @@ private fun StatusPanel(ui: UiState, name: String, deviceId: String) {
         }
         cam?.note?.let { Text(it, color = Color(0xFFFFB74D), fontSize = 11.sp) }
         st.lastUploadError?.let { Text("upload: $it", color = Color(0xFFFF8A65), fontSize = 11.sp) }
+        st.uploadBackoff?.let { Text("uploads backing off: $it", color = Color(0xFFFF8A65), fontSize = 11.sp) }
     }
 }
 

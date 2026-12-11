@@ -19,7 +19,11 @@
   JSON at ``web.pose_hz``, commands from the dashboard (:meth:`HubApp.command`);
 * the recorder (:mod:`kifive_hub.recorder`) tapping every incoming datagram (a write error ends
   the recording, never the phone intake);
-* collectors for "floor from feet" and the keypoint refinement of the calibration.
+* collectors for "floor from feet" and the keypoint refinement of the calibration;
+* the model choices: the hub's model store is re-read every ``MODEL_SCAN_INTERVAL_S``; the
+  dashboard sets the model of all phones (``set_model``) or of one phone (``set_phone_config``),
+  both kept in ``dashboard.json``, and is warned (as is the log) about configured models missing
+  from the store and phones that need an a16w8 variant the hub does not have.
 
 Every hub timestamp comes from :func:`kifive_hub.clock.now_ns` (SPEC 2.2).
 
@@ -52,9 +56,10 @@ from . import __version__
 from . import clock
 from . import models as M
 from . import skeleton as S
-from .calibration.session import CalibrationSession
+from .calibration.session import CalibrationSession, saved_calibration_path, saved_calibrations
 from .calibration.store import Calibration
 from .config import (
+    PHONE_CONFIG_KEYS,
     PHONE_MODES,
     ConfigError,
     DashboardSettings,
@@ -62,6 +67,7 @@ from .config import (
     check_phone_setting,
     config_to_dict,
     hub_identity,
+    resolve_data_dir,
 )
 from .engine import FusionEngine, PoseResult
 from .layouts import get_layout
@@ -93,12 +99,13 @@ log = logging.getLogger(__name__)
 PHONE_COMMANDS = ("identify", "lock_focus", "unlock_focus", "lock_exposure", "unlock_exposure", "reload_model",
                   "set_name", "snapshot")
 UPLOAD_KINDS = ("calib", "preview", "snapshot")
-#: Per-phone CONFIG overrides the ``set_phone_config`` command accepts.
-PHONE_CONFIG_KEYS = ("model_id", "width", "height", "fps", "preview_interval_ms", "calib_interval_ms")
 #: A calibration JPEG whose capture time (mapped to hub time) lies further in the future or the
 #: past than this cannot be right (SPEC 2.2: unconverted UNKNOWN timestamp source, clock jump).
 UPLOAD_MAX_FUTURE_NS = 100_000_000
 UPLOAD_MAX_AGE_NS = 10_000_000_000
+#: The hub's model store (``<data_dir>/models``) is re-read this often (models fetched while the
+#: hub runs appear in the dashboard's Model choices and clear the "not in the model store" warning).
+MODEL_SCAN_INTERVAL_S = 5.0
 #: Recording file names: no directory, drive or leading dot.
 _RECORDING_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}")
 
@@ -264,6 +271,12 @@ class HubApp:
         self.mode = cfg.phones.mode
         self.phone_modes: dict[str, str] = {}
         self.phone_overrides: dict[str, dict] = copy.deepcopy(cfg.phones.overrides)
+        # models: the hub's model store (id -> meta.json), re-read by the housekeeping loop
+        self.local_models: dict[str, dict] = self._scan_models() or {}
+        self._models_scanned_ns = clock.now_ns()
+        self._logged_warnings: set[str] = set()
+        same_dir = resolve_data_dir(None).expanduser().resolve() == self.data_dir.expanduser().resolve()
+        self._cli = "kifive-hub" if same_dir else f'kifive-hub --data-dir "{self.data_dir}"'
 
         # calibration
         self.calibration_error: str | None = None
@@ -273,6 +286,7 @@ class HubApp:
         self.calibration_source = "file" if calibration is not None else None
         self.calibration_saved_path: str | None = (str(cfg.calibration_path)
                                                    if calibration is not None and cfg.calibration_path.is_file() else None)
+        self.calibration_loaded_from: str | None = None     # a backup loaded from the dashboard (not saved)
 
         # recording (before the engine settings, which are recorded when they change)
         self.recorder: RecordingWriter | None = None
@@ -331,6 +345,15 @@ class HubApp:
         self._timer_resolution = False
 
     # ================================================================== setup helpers
+    def _scan_models(self) -> dict[str, dict] | None:
+        """``meta.json`` of every complete model in the hub's model store by id (``None`` when the
+        store cannot be read)."""
+        try:
+            return {m["id"]: m for m in M.list_local(self.data_dir)}
+        except OSError as e:
+            log.warning("cannot list the models in %s: %s", M.models_root(self.data_dir), e)
+            return None
+
     def _load_calibration_file(self) -> Calibration | None:
         p = self.cfg.calibration_path
         if not p.is_file():
@@ -434,6 +457,7 @@ class HubApp:
         log.info("kifive hub %s (%s) ready: dashboard http://%s:%d/  UDP %d  mode %s  calibration %s",
                  self.hub_name, self.hub_id, host, self.http_port, self.udp.port, self.mode,
                  "loaded" if self.calibration is not None else "none")
+        self._log_model_warnings()
 
     async def stop(self) -> None:
         """Graceful shutdown (idempotent): a running capture ends (HTTP requests waiting for it
@@ -503,18 +527,24 @@ class HubApp:
             await self.stop()
 
     # ================================================================== phones
+    def phone_value(self, device_id: str, key: str, *, warn: bool = True) -> Any:
+        """One CONFIG setting of a phone: its override, else the ``[phones]`` value (or the
+        dashboard's model of all phones). Overrides are validated when they are set; one that is
+        not valid (any more) is skipped here instead of failing."""
+        o = self.phone_overrides.get(device_id, {})
+        if key in o:
+            try:
+                return check_phone_setting(key, o[key], self.layout.id)
+            except ConfigError as e:
+                if warn:
+                    log.warning("phone %s: ignoring override: %s", device_id, e)
+        return getattr(self.cfg.phones, key)
+
     def phone_config(self, ph: Phone) -> dict:
         """CONFIG body for one phone (SPEC 4.4)."""
-        p = self.cfg.phones
-        o = self.phone_overrides.get(ph.device_id, {})
 
-        def value(key: str) -> Any:              # overrides are validated when set; never fail here
-            if key in o:
-                try:
-                    return check_phone_setting(key, o[key], self.layout.id)
-                except ConfigError as e:
-                    log.warning("phone %s: ignoring override: %s", ph.device_id, e)
-            return getattr(p, key)
+        def value(key: str) -> Any:
+            return self.phone_value(ph.device_id, key)
 
         host = self.cfg.network.advertise_host or (local_ip_toward(ph.addr[0]) if ph.addr else "127.0.0.1")
         return {
@@ -770,10 +800,11 @@ class HubApp:
         return c.result
 
     # ================================================================== calibration
-    def _apply_calibration(self, calib: Calibration | None, source: str) -> None:
+    def _apply_calibration(self, calib: Calibration | None, source: str, loaded_from: str | None = None) -> None:
         self.engine.set_calibration(calib)
         self.calibration = calib
         self.calibration_source = source if calib is not None else None
+        self.calibration_loaded_from = loaded_from
         self._record(lambda rec, t: rec.calibration(calib, t))
         log.info("calibration in use: %s (%s)", "none" if calib is None else f"{len(calib.cameras)} cameras", source)
 
@@ -802,21 +833,41 @@ class HubApp:
                 self.collector.done.set()
             return {"ok": True}
         if action == "load":
-            # install a calibration document (e.g. the simulator's ground truth, or a file picked in
-            # the dashboard); with "save": true it also replaces calibration.json (with a backup)
-            try:
-                calib = Calibration.from_json(args.get("calibration"))
-            except (ValueError, TypeError, KeyError) as e:
-                return {"ok": False, "error": f"invalid calibration: {e}"}
+            # install a calibration: a document ({"calibration": {...}}, e.g. the simulator's ground
+            # truth) or a saved file ({"file": name}: calibration.json or one of its backups as listed
+            # by GET /api/calibration/files, the dashboard's Load control). It is used at once; only
+            # with "save": true does it replace calibration.json (whose old version is backed up)
+            if self._calib_lock.locked():
+                return {"ok": False, "error": f"busy ({self.calib_busy})"}
+            name = args.get("file")
+            if name is not None:
+                p = saved_calibration_path(self.cfg.calibration_path, name)
+                if p is None:
+                    return {"ok": False, "error": f"no saved calibration {name!r}"}
+                try:
+                    calib = await loop.run_in_executor(None, Calibration.load, p)
+                except (OSError, ValueError, TypeError, KeyError) as e:
+                    return {"ok": False, "error": f"cannot load {name}: {e}"}
+            else:
+                try:
+                    calib = Calibration.from_json(args.get("calibration"))
+                except (ValueError, TypeError, KeyError) as e:
+                    return {"ok": False, "error": f"invalid calibration: {e}"}
             if not calib.cameras:
                 return {"ok": False, "error": "the calibration has no cameras"}
+            save = bool(args.get("save"))
             self.calib.close()
             self.calib = self._new_session(calib)
-            if args.get("save"):
+            source, loaded_from = ("loaded", name) if name is not None else ("uploaded", None)
+            if save:
                 path = await loop.run_in_executor(self._cpu, lambda: self.calib.save(self.cfg.calibration_path))
                 self.calibration_saved_path = str(path)
-            self._apply_calibration(calib, "file" if args.get("save") else "uploaded")
-            return {"ok": True, "cameras": calib.device_ids, "saved": bool(args.get("save"))}
+                source, loaded_from = "file", None
+            elif name == self.cfg.calibration_path.name:         # the file itself: as "revert"
+                self.calibration_saved_path = str(self.cfg.calibration_path)
+                source, loaded_from = "file", None
+            self._apply_calibration(calib, source, loaded_from)
+            return {"ok": True, "cameras": calib.device_ids, "saved": save, "file": name}
         if action == "apply":
             calib = self.calib.result()
             if calib is None:
@@ -880,12 +931,19 @@ class HubApp:
         self.calib_last = {"action": action, **res}
         return res
 
+    def calibration_files(self) -> list[dict]:
+        """``calibration.json`` and its backups, newest first (``GET /api/calibration/files``, the
+        dashboard's Load control); reads every file, so call it off the event loop."""
+        return saved_calibrations(self.cfg.calibration_path)
+
     def calibration_summary(self) -> dict:
-        """Calibration in use (cameras for the 3D view frusta)."""
+        """Calibration in use (cameras for the 3D view frusta). ``source``: ``"file"`` (saved as
+        ``calibration.json``), ``"wizard"`` (computed, not saved), ``"loaded"`` (a backup loaded
+        from the dashboard, ``loaded_from``), ``"uploaded"`` (a document, e.g. the simulator's)."""
         calib = self.calibration
         out: dict[str, Any] = {"calibrated": calib is not None, "source": self.calibration_source,
                                "path": str(self.cfg.calibration_path), "saved_path": self.calibration_saved_path,
-                               "error": self.calibration_error}
+                               "loaded_from": self.calibration_loaded_from, "error": self.calibration_error}
         if calib is None:
             return out
         cams = []
@@ -986,21 +1044,50 @@ class HubApp:
                 self._save_settings()
             ok = self.udp.send_command(did, body)
             return {"ok": ok}
+        if cmd == "set_model":
+            try:
+                mid, note = self._check_model_choice(m.get("model_id"), "model_id")
+            except ConfigError as e:
+                return {"ok": False, "error": str(e)}
+            self.cfg.phones.model_id = mid
+            self.settings.model_id = mid
+            self._save_settings()
+            n = self.udp.send_config_all()
+            log.info("model of all phones -> %s (%d phones)", mid, n)
+            return {"ok": True, "model_id": mid, "phones": n, **({"warning": note} if note else {})}
         if cmd == "set_phone_config":
             did = normalize_device_id(m.get("device_id"))
             if did is None or did not in self.udp.phones:
                 return {"ok": False, "error": "unknown phone"}
-            new = {}
+            new: dict[str, Any] = {}
+            notes = []
             for k in PHONE_CONFIG_KEYS:            # validated before anything is stored
-                if m.get(k) is not None:
-                    try:
-                        new[k] = check_phone_setting(k, m[k], self.layout.id)
-                    except ConfigError as e:
-                        return {"ok": False, "error": str(e)}
+                v = m.get(k)
+                if v is None:
+                    continue
+                if isinstance(v, str) and v == "":   # remove the override: the phone gets the global value
+                    new[k] = None
+                    continue
+                try:
+                    if k == "model_id":
+                        new[k], note = self._check_model_choice(v, k)
+                        if note:
+                            notes.append(note)
+                    else:
+                        new[k] = check_phone_setting(k, v, self.layout.id)
+                except ConfigError as e:
+                    return {"ok": False, "error": str(e)}
             o = self.phone_overrides.setdefault(did, {})
-            o.update(new)
+            for k, v in new.items():
+                if v is None:
+                    o.pop(k, None)
+                else:
+                    o[k] = v
+            if new:
+                self.settings.phone_config.setdefault(did, {}).update(new)
+                self._save_settings()
             sent = self.udp.send_config(self.udp.phones[did])
-            return {"ok": True, "overrides": o, "sent": sent}
+            return {"ok": True, "overrides": o, "sent": sent, **({"warning": "; ".join(notes)} if notes else {})}
         if cmd == "forget_phone":
             did = normalize_device_id(m.get("device_id"))
             return {"ok": bool(did) and self.udp.forget(did)}
@@ -1099,6 +1186,139 @@ class HubApp:
         self._save_settings()
         return {"ok": True, which: config_to_dict(c)}
 
+    # ================================================================== models
+    def _check_model_choice(self, value: Any, where: str) -> tuple[str, str | None]:
+        """Validate a model chosen in the dashboard (``set_model``, ``set_phone_config``): a model of
+        the hub's model store or of the catalogue (``kifive-hub models list``) whose keypoint layout
+        is the hub's. Returns ``(model_id, note)``, the note telling how to get a catalogue model
+        that is not in the store yet; raises :class:`ConfigError`."""
+        mid = check_phone_setting("model_id", value, self.layout.id, where)
+        if not M.is_model_id(mid):
+            raise ConfigError(f"{where}: invalid model id {mid!r}")
+        meta = self.local_models.get(mid)
+        if meta is not None:
+            lay = meta.get("layout_id")
+            if lay != self.layout.id:
+                raise ConfigError(f"{where} {mid!r} outputs keypoint layout {lay} but the hub fuses layout "
+                                  f"{self.layout.id}: set hub.layout_id = {lay} (and restart the hub) or choose a "
+                                  f"layout-{self.layout.id} model")
+            return mid, None
+        if M.catalog_layout_id(mid) is None:
+            raise ConfigError(f"{where}: unknown model {mid!r}: it is neither in the hub's model store "
+                              f"({M.models_root(self.data_dir)}) nor in the catalogue")
+        return mid, f"{mid} is not in the hub's model store yet: {self._model_fix(mid)}"
+
+    def _model_fix(self, mid: str) -> str:
+        """How to put model ``mid`` into the hub's model store."""
+        base, prec = M.split_variant_id(mid)
+        if base not in M.CATALOG:
+            return f"copy its directory into {M.models_root(self.data_dir)}"
+        if prec == "fp32":
+            return f"{self._cli} models fetch {mid}"
+        if base in self.local_models:
+            return f"{self._cli} models quantize {base}"
+        return f"{self._cli} models fetch {base}, then {self._cli} models quantize {base}"
+
+    def _phone_label(self, device_id: str) -> str:
+        ph = self.udp.phones.get(device_id)
+        if ph is not None:
+            return ph.name
+        name = self.settings.phone_names.get(device_id) or self.phone_overrides.get(device_id, {}).get("name")
+        return str(name) if name else device_id[-6:]
+
+    def model_warnings(self) -> list[dict]:
+        """Problems of the configured models (``[phones] model_id`` or the dashboard's model of all
+        phones, and every per-phone model): not in the hub's model store (phones that do not have
+        the model cannot load it), or a keypoint layout that is not the hub's. ``[{"level", "text"}]``."""
+        users: dict[str, list[str]] = {self.cfg.phones.model_id: ["all phones"]}
+        for did in sorted(self.phone_overrides):
+            mid = self.phone_overrides[did].get("model_id")
+            if isinstance(mid, str) and M.is_model_id(mid):
+                users.setdefault(mid, []).append(self._phone_label(did))
+        out: list[dict] = []
+        for mid, who in users.items():
+            meta = self.local_models.get(mid)
+            if meta is None:
+                out.append({"level": "warn", "text": f"model {mid} ({', '.join(who)}) is not in the hub's model store "
+                                                     f"{M.models_root(self.data_dir)}: phones that do not have it cannot "
+                                                     f"load it; {self._model_fix(mid)}"})
+            elif meta.get("layout_id") != self.layout.id:
+                out.append({"level": "bad", "text": f"model {mid} ({', '.join(who)}) outputs keypoint layout "
+                                                    f"{meta.get('layout_id')} but the hub fuses layout {self.layout.id}: "
+                                                    "its frames are not fused (phones.model_id / hub.layout_id)"})
+        return out
+
+    def _phone_model_warnings(self, ph: Phone) -> list[dict]:
+        """Model problems a phone reports in STATUS (SPEC 4.3, 5.2): it needs the a16w8 variant of
+        its model and the hub does not have it (its SoC has no fp16 on the NPU, or the fp32 model
+        fell back to the CPU), or a model error (``model.error``: load / download failure, or why
+        the NPU was not used)."""
+        m = ph.model_status()
+        want = self.phone_value(ph.device_id, "model_id", warn=False)
+        base, prec = M.split_variant_id(want)
+        running = m.get("precision") or (M.split_variant_id(m["id"])[1] if m.get("id") else "fp32")
+        soc, err = ph.info.get("soc"), m.get("error")
+        why = None
+        if prec == "fp32" and running not in M.QUANTIZED_PRECISIONS:
+            if M.soc_needs_quantized(soc):
+                why = f"its NPU ({soc}) has no fp16, so fp32 models do not run on it"
+            elif m.get("backend") == "cpu" and m.get("loaded") and err:
+                why = f"{m.get('id') or want} failed on the NPU and runs on the CPU ({err})"
+        if why is not None:
+            try:
+                vid = M.variant_id(base)
+            except ValueError:
+                vid = None
+            if vid is not None and vid not in self.local_models:
+                return [{"level": "warn", "text": f"needs the a16w8 model {vid}: {why}; the hub does not have it: "
+                                                  f"{self._model_fix(vid)}"}]
+        if err:
+            where = " (runs on the CPU)" if m.get("backend") == "cpu" and m.get("loaded") else ""
+            return [{"level": "warn", "text": f"model {m.get('id') or want}{where}: {err}"}]
+        return []
+
+    def models_state(self) -> dict:
+        """The dashboard's Model choices: ``choices`` (the models in the hub's store, a16w8 variants
+        and models of another keypoint layout labelled, plus configured models that are not in the
+        store), the model of all phones and :meth:`model_warnings`."""
+        local = self.local_models
+        with_variant = {M.split_variant_id(mid)[0] for mid in local if M.split_variant_id(mid)[1] != "fp32"}
+        choices = []
+        for mid, meta in local.items():
+            lay = meta.get("layout_id")
+            base = meta.get("base_id") if isinstance(meta.get("base_id"), str) else None
+            prec = meta.get("precision", "fp32")
+            notes = [f"{prec} of {base}"] if base else (["+ a16w8"] if mid in with_variant else [])
+            if lay != self.layout.id:
+                notes.append(f"layout {lay}: needs hub.layout_id = {lay}")
+            choices.append({"id": mid, "name": meta.get("name"), "layout_id": lay, "precision": prec, "base_id": base,
+                            "local": True, "usable": lay == self.layout.id,
+                            "label": mid + (f" ({'; '.join(notes)})" if notes else "")})
+        configured = [self.cfg.phones.model_id] + [o.get("model_id") for o in self.phone_overrides.values()]
+        for mid in dict.fromkeys(configured):
+            if isinstance(mid, str) and mid not in local:
+                choices.append({"id": mid, "name": None, "layout_id": M.catalog_layout_id(mid), "precision": None,
+                                "base_id": None, "local": False, "usable": True, "label": f"{mid} (not on the hub)"})
+        return {"model_id": self.cfg.phones.model_id, "layout_id": self.layout.id,
+                "store": str(M.models_root(self.data_dir)), "choices": choices, "warnings": self.model_warnings()}
+
+    def _log_model_warnings(self) -> None:
+        """Log each model warning (configuration, online phones) once when it appears."""
+        texts = [w["text"] for w in self.model_warnings()]
+        for ph in self.udp.phones.values():
+            if ph.online:
+                texts += [f"phone {ph.name} ({ph.device_id}): {w['text']}" for w in self._phone_model_warnings(ph)]
+        for t in texts:
+            if t not in self._logged_warnings:
+                log.warning("%s", t)
+        self._logged_warnings = set(texts)
+
+    async def _rescan_models(self) -> None:
+        loop = asyncio.get_running_loop()
+        found = await loop.run_in_executor(None, self._scan_models)
+        if found is not None:
+            self.local_models = found
+
     # ================================================================== state for the dashboard
     def _phone_warnings(self, ph: Phone, d: dict, fs: dict | None) -> list[dict]:
         """Problems of one phone for the dashboard: ``{"level": "bad" | "warn" | "info", "text"}``
@@ -1124,6 +1344,7 @@ class HubApp:
         if fs is not None and fs.get("uncalibrated"):
             out.append({"level": "warn", "text": "needs calibration (resolution changed)" if fs.get("in_calibration")
                         else "not calibrated: not used for the pose"})
+        out += self._phone_model_warnings(ph)
         return out
 
     def _phone_json(self, ph: Phone, now: int, fusion: dict | None = None) -> dict:
@@ -1147,6 +1368,8 @@ class HubApp:
             if ov.get("t_hub_ns") is not None and pv.t_hub_ns is not None and abs(ov["t_hub_ns"] - pv.t_hub_ns) < 1_000_000:
                 d["preview"]["corners"] = ov.get("corners")
         d["mode_override"] = self.phone_modes.get(ph.device_id)
+        d["model_override"] = self.phone_overrides.get(ph.device_id, {}).get("model_id")
+        d["model_wanted"] = self.phone_value(ph.device_id, "model_id", warn=False)
         return d
 
     def engine_state(self) -> dict:
@@ -1196,6 +1419,7 @@ class HubApp:
             "engine": self.engine_state(),
             "outputs": self.outputs_state(),
             "calibration": self.calibration_summary(),
+            "models": self.models_state(),
             "wizard": wiz,
             "recording": None if self.recorder is None else self.recorder.stats(),
             "recording_error": self.recording_error,
@@ -1311,6 +1535,10 @@ class HubApp:
         while True:
             await asyncio.sleep(1.0)
             self._record(lambda rec, t: rec.flush())
+            if clock.now_ns() - self._models_scanned_ns >= MODEL_SCAN_INTERVAL_S * 1e9:
+                self._models_scanned_ns = clock.now_ns()
+                await self._rescan_models()
+            self._log_model_warnings()
             # forget previews of phones that left long ago
             now = clock.now_ns()
             for did in list(self.previews):

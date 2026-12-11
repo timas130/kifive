@@ -32,7 +32,7 @@ from .clock import now_s
 from .config import ConfigError, HubConfig, config_to_dict, load_config
 from .protocol import PORT_LIVELINK, PORT_UDP, PORT_VMC
 
-__all__ = ["main", "COMMANDS"]
+__all__ = ["main", "COMMANDS", "replay_path"]
 
 log = logging.getLogger("kifive_hub")
 
@@ -51,8 +51,9 @@ COMMANDS: dict[str, str] = {
 _EPILOG = "commands:\n" + "\n".join(f"  {k:<16} {v}" for k, v in COMMANDS.items()) + """
 
 Typical session:
-  kifive-hub run                         start the hub, open the dashboard URL it prints
+  kifive-hub run --mode track            start the hub, open the dashboard URL it prints
   kifive-hub sim --install-gt            (another terminal) 3 simulated phones, calibrated
+                                         (the hub's calibration.json is not changed)
   kifive-hub models fetch                fetch the default model for the phones
 
 Data dir (calibration, models, recordings, hub.toml): --data-dir, $KIFIVE_DATA_DIR, ~/.kifive.
@@ -187,7 +188,8 @@ def _cmd_sim(gargs: argparse.Namespace, argv: list[str]) -> int:
         "Simulated phones and a synthetic actor (walking in a circle, waving, finger curls, talking) that speak the "
         "real phone protocol to a hub: HELLO/STATUS, clock-sync pongs, 60 fps keypoint FRAMEs, preview JPEGs and, "
         "in calibrate mode, rendered ChArUco board JPEGs that follow the dashboard's calibration wizard. "
-        "--install-gt gives the hub the true calibration so tracking works immediately."))
+        "--install-gt gives the hub the true calibration so tracking works immediately; the hub's saved "
+        "calibration.json stays as it is unless --save-gt is given (Revert in the dashboard goes back to it)."))
     p.add_argument("--hub", metavar="HOST[:PORT]", default=None, help=f"hub UDP address (default 127.0.0.1:{PORT_UDP})")
     p.add_argument("--discover", action="store_true", help="find the hub by its broadcast beacon")
     p.add_argument("--phones", type=int, default=d.phones, help=f"number of phones (default {d.phones})")
@@ -213,7 +215,11 @@ def _cmd_sim(gargs: argparse.Namespace, argv: list[str]) -> int:
     p.add_argument("--duration", type=float, default=None, help="stop after this many seconds")
     p.add_argument("--gt-out", metavar="FILE", help="write the ground-truth calibration.json here")
     p.add_argument("--install-gt", action="store_true",
-                   help="send the ground-truth calibration to the hub and save it there (tracking works at once)")
+                   help="send the ground-truth calibration to the hub, which uses it until it restarts (tracking works "
+                        "at once); its calibration.json is not changed")
+    p.add_argument("--save-gt", action="store_true",
+                   help="like --install-gt, and the hub also saves it as its calibration.json (the old file is kept "
+                        "in calibration_backups/)")
     p.add_argument("--stats-every", type=float, default=5.0, help="print a status line every N s (0 = never)")
     p.add_argument("--t0-ns", type=int, default=None, help=argparse.SUPPRESS)       # tests: shared actor time origin
     a = p.parse_args(argv)
@@ -262,10 +268,13 @@ def _cmd_sim(gargs: argparse.Namespace, argv: list[str]) -> int:
         await sim.start()
         print(f"simulating {len(sim.phones)} phones -> {host}:{port} (actor t0 {sim.t0_ns})", flush=True)
         try:
-            if a.install_gt:
-                r = await sim.install_ground_truth(save=True, timeout_s=15.0)
-                print("ground-truth calibration installed on the hub" if r.get("ok")
-                      else f"could not install the ground truth: {r.get('error')}", flush=True)
+            if a.install_gt or a.save_gt:
+                r = await sim.install_ground_truth(save=a.save_gt, timeout_s=15.0)
+                if r.get("ok"):
+                    print("ground-truth calibration installed on the hub" + (
+                        " and saved as its calibration.json" if a.save_gt else " (not saved)"), flush=True)
+                else:
+                    print(f"could not install the ground truth: {r.get('error')}", flush=True)
             t_end = now_s() + a.duration if a.duration else None
             next_stats = now_s() + a.stats_every if a.stats_every > 0 else None
             while not stop.is_set():
@@ -371,7 +380,8 @@ def _cmd_replay(gargs: argparse.Namespace, argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="kifive-hub replay", description=(
         "Replay a .kfrec recording (raw phone packets + calibration) into a fresh fusion engine, at real speed or "
         "as fast as possible, optionally streaming to Live Link / VMC or saving the solved poses."))
-    p.add_argument("file", help=".kfrec file (a bare name is looked up in the recordings directory)")
+    p.add_argument("file", help=".kfrec file; a name that is not a file is looked up in the recordings directory "
+                               "(.kfrec may be left out)")
     p.add_argument("--speed", type=float, default=1.0, help="1 = real time (default), 2 = twice as fast")
     p.add_argument("--max-speed", action="store_true", help="as fast as possible")
     p.add_argument("--calibration", metavar="FILE", help="use this calibration.json instead of the recorded one")
@@ -384,11 +394,7 @@ def _cmd_replay(gargs: argparse.Namespace, argv: list[str]) -> int:
     cfg = _load(gargs)
     from .recorder import RecordingReader, replay
 
-    path = Path(a.file)
-    if not path.exists() and not path.is_absolute():
-        alt = cfg.recordings_dir / a.file
-        if alt.exists():
-            path = alt
+    path = replay_path(a.file, cfg.recordings_dir)
     try:
         reader = RecordingReader(path)
     except (OSError, ValueError) as e:
@@ -454,6 +460,19 @@ def _cmd_replay(gargs: argparse.Namespace, argv: list[str]) -> int:
                             curve_names=np.array(CURVE_NAMES))
         print(f"saved {len(rows['t'])} poses to {a.out}")
     return 0
+
+
+def replay_path(name: str, recordings_dir: Path) -> Path:
+    """The recording ``kifive-hub replay NAME`` means: ``NAME`` itself when it exists, else (for a
+    relative name) ``<recordings_dir>/NAME`` or ``<recordings_dir>/NAME.kfrec``; ``NAME`` when none
+    exists (the reader then reports it)."""
+    path = Path(name)
+    if path.exists() or path.is_absolute():
+        return path
+    for alt in (recordings_dir / name, recordings_dir / (name + ".kfrec")):
+        if alt.is_file():
+            return alt
+    return path
 
 
 # ============================================================================================ misc

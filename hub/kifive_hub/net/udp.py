@@ -195,7 +195,8 @@ _CAMERA_FIELDS: dict[str, Callable[[Any], Any]] = {
     "camera_id": _str, "width": _int, "height": _int, "fps": _num, "timestamp_source": _str,
     "sensor_orientation": _int, "upright_rotation_deg": _num, "focus_locked": _bool, "exposure_locked": _bool,
     "exposure_ns": _int, "iso": _int}
-_MODEL_FIELDS: dict[str, Callable[[Any], Any]] = {"id": _str, "layout_id": _int, "backend": _str, "loaded": _bool}
+_MODEL_FIELDS: dict[str, Callable[[Any], Any]] = {"id": _str, "layout_id": _int, "backend": _str, "loaded": _bool,
+                                                  "precision": _str, "error": _str}
 
 
 @dataclass
@@ -295,6 +296,11 @@ class Phone:
         """``camera.upright_rotation_deg`` from HELLO / STATUS (SPEC 4.7), if the phone sent a number."""
         return _num(self.camera.get("upright_rotation_deg"))
 
+    def model_status(self) -> dict:
+        """``model`` from STATUS with the documented keys and types (SPEC 4.3; others are None)."""
+        m = self.model
+        return {k: f(m.get(k)) for k, f in _MODEL_FIELDS.items()}
+
     def model_layout_id(self) -> int | None:
         """``model.layout_id`` from STATUS: the keypoint layout of the model the phone runs."""
         return _int(self.model.get("layout_id"))
@@ -336,7 +342,7 @@ class Phone:
             "android_sdk": _int(self.info.get("android_sdk")),
             "app_version": _str(self.info.get("app_version")),
             "camera": {k: f(cam.get(k)) for k, f in _CAMERA_FIELDS.items()},
-            "model": {k: f(self.model.get(k)) for k, f in _MODEL_FIELDS.items()},
+            "model": self.model_status(),
             "fps": round(self.fps(now_ns), 2),
             "phone_fps": _num(st.get("fps")),
             "infer_ms": None if infer is None else round(float(infer), 2),

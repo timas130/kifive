@@ -507,3 +507,28 @@ def test_catalog_layout_of_models_and_variants():
     assert models.catalog_layout_id("rtmpose-m-halpe26") == 2
     assert models.catalog_layout_id("rtmpose-m-halpe26-a16w8") == 2
     assert models.catalog_layout_id("my-own-model") is None
+
+
+def test_model_ids():
+    for ok in ("rtmw-m-256", "rtmw-m-256-a16w8", "a", "my_model.v2"):
+        assert models.is_model_id(ok), ok
+    for bad in ("", "../x", "Rtmw", "-x", "x/y", "rtmw\n", "x" * 65, None, 7):
+        assert not models.is_model_id(bad), bad
+
+
+def test_npu_quantized_socs_match_the_android_app():
+    """The hub warns about phones that need an a16w8 model with the same SoC list as the app
+    (android :core ``HtpSoc.needsQuantized``: HTP v68 and the SoCs without fp16 on the HTP)."""
+    assert models.soc_needs_quantized("SM8350") and models.soc_needs_quantized(" sm7325 ")
+    assert not models.soc_needs_quantized("SM8650") and not models.soc_needs_quantized(None)
+    kt = (Path(__file__).resolve().parents[2] / "android" / "core" / "src" / "main" / "kotlin" / "app" / "kifive"
+          / "capture" / "core" / "pose" / "ModelVariants.kt")
+    if not kt.is_file():
+        pytest.skip("android sources not present")
+    import re
+
+    src = kt.read_text(encoding="utf-8")
+    v68 = set(re.findall(r'"([A-Z0-9]+)" to 68\b', src))
+    no_fp16 = set(re.findall(r'"([A-Z0-9]+)"', re.search(r"NO_FP16 = setOf\(([^)]*)\)", src).group(1)))
+    assert v68 and no_fp16
+    assert models.NPU_NEEDS_QUANTIZED_SOCS == v68 | no_fp16

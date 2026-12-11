@@ -38,6 +38,12 @@ UE 5.5 / 5.6 / 5.7 APIs documented in `docs/research/ue-livelink.md`, with `!UE_
 guards for version differences; the signatures it uses were checked against the 5.5, 5.6 and 5.7
 engine source, but the plugin has not been compiled with Unreal Build Tool or run in the editor yet.
 
+**If the build fails** (Unreal says the modules could not be compiled): close the editor,
+right-click the `.uproject` > *Generate Visual Studio project files*, open the `.sln` in Visual
+Studio 2022, build the *Development Editor* / *Win64* configuration and read the errors in the
+*Error List* / *Output* window (the editor log is in `<YourProject>/Saved/Logs/`). Please report
+them with the engine version.
+
 ## Add the source
 
 1. Start the hub (`kifive-hub run`). By default its Live Link output sends KFLL to `127.0.0.1:39600`;
@@ -83,6 +89,11 @@ For UE5 Mannequin (`SKM_Manny`/`SKM_Quinn`), MetaHuman bodies and other humanoid
 4. For a rig with other bone names, create a Blueprint class with parent *KiFive Humanoid Retarget
    Asset* (Content Browser: *Blueprint Class > All Classes*), edit its **Bone Map** (KiFive bone name ->
    your bone name; map to `None` to skip a bone) and pick that Blueprint class on the node instead.
+5. To see the character move, press **Play** or **Simulate**, or tick **Update Animation in Editor**
+   on its Skeletal Mesh component. A character placed in the level does not run its Animation
+   Blueprint in the editor viewport otherwise and stays in its reference pose, although the subject
+   is green in the Live Link window. The Animation Blueprint editor's preview also shows the live
+   pose.
 
 What it does (the math is in `Source/KiFiveLiveLink/Private/Core/KiFiveRetarget.h`):
 
@@ -123,16 +134,23 @@ Gives full IK Retargeter control (retarget poses, chain settings, IK):
 5. IK Retargeter: create IK Rigs for the KiFive mesh and for your character (*Auto Create Retarget
    Chains*: the KiFive mesh is recognised as "UE5 Mannequin"), create an IK Retargeter between them and
    align the retarget poses (*Auto Align*), since KiFive is a T-pose and most characters are not.
+6. As in option 1, press **Play** / **Simulate** or tick **Update Animation in Editor** on both
+   skeletal mesh components to see the character move.
 
 ### Face curves
 
 The curves use the ARKit blendshape names in the PascalCase form Unreal and Live Link Face use
 (`EyeBlinkLeft`, `JawOpen`, `MouthSmileLeft`, ... - *Left* is the subject's left), so MetaHuman and
-ARKit pose-asset setups work unchanged:
+ARKit pose-asset setups work unchanged. The hub sends 19 of the 52 ARKit curves: jaw open, mouth
+close / funnel / pucker / smile / frown / stretch, eye blink / wide, brow inner up / down / outer
+up (the list is in `docs/SETUP.md` section 10.6). There is no gaze, cheek, nose or tongue curve and
+no `HeadYaw` / `HeadPitch` / `HeadRoll`: the head rotates with the `KiFive` subject's bones.
 
 * **MetaHuman face**: in the face AnimBP use the Live Link Face ARKit path with subject `KiFive_Face`
   (Basic role, curves only), or a Live Link Pose node with subject `KiFive_Face` feeding the ARKit
-  mapping pose asset (`mh_arkit_mapping_pose`).
+  mapping pose asset (`mh_arkit_mapping_pose`). On the MetaHuman Blueprint (*Live Link* section) set
+  the face subject (*LLink Face Subj*) to `KiFive_Face` and leave the head-rotation option (*LLink
+  Face Head*) off.
 * **Any mesh with ARKit morph targets**: a Live Link Pose node on `KiFive_Face`; curves whose names
   match morph targets drive them when the curve is flagged as a morph target curve (check the
   Skeleton's *Anim Curves* tab).
@@ -149,6 +167,7 @@ ARKit pose-asset setups work unchanged:
 | `Connected, waiting for frames` | STATIC packets arrive but no frames: the hub is not tracking (no calibration or no person in view). |
 | Subject missing / yellow | Subjects appear after the first STATIC (<= 1 s) and turn yellow when no frame arrived for 0.5 s (Live Link setting). Subject names are configurable on the hub (defaults `KiFive`, `KiFive_Face`); the Live Link Pose node must use the same name. A subject removed by hand in the Live Link window comes back only when the source is re-created, the hub changes its layout, or the hub stops for longer than the subject timeout. |
 | Motion jitters or lags | Live Link interpolates in *Engine Time* mode and deliberately lags ~1.5 frames (`LiveLink.TimedDataInput.NumFramesForSmoothOffset`). For lower latency use *Evaluation Mode = Latest* in the source settings or reduce *Engine Time Offset*; for smoother Wi-Fi streams enable *Use Hub Timestamps*. *Buffer Size (Frames)* (default 10) is plenty at 60 Hz. |
+| Subject is green but the character keeps its reference pose | In the editor viewport the Animation Blueprint of a placed character runs only in Play / Simulate or with *Update Animation in Editor* ticked on its Skeletal Mesh component. |
 | Character faces the wrong way / is twisted | Set *Target Facing* explicitly on the retarget asset; check the bone map; a rig whose reference pose is far from a humanoid A/T-pose may need *Bones Keeping Reference Direction*. |
 | Character floats or sinks | *Pelvis Scale Override* (0 = automatic hip-height ratio). |
 

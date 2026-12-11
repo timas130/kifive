@@ -3,7 +3,9 @@ package app.kifive.capture.net
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.os.SystemClock
 import android.util.Log
+import app.kifive.capture.core.net.UploadBackoff
 import app.kifive.capture.core.net.UploadRequest
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -20,7 +22,8 @@ import java.util.concurrent.atomic.AtomicLong
  * metadata in `X-KF-*` headers (`X-KF-Slot` for calibration frames taken on the hub-time slot
  * grid). The NV21 buffer comes from a small pool owned by this class; encoding and the HTTP
  * request run on one background thread, and a new job is dropped while the previous one is
- * still running (never queue frames behind a slow network).
+ * still running (never queue frames behind a slow network). The results of calibration and
+ * preview uploads feed [backoff], which the caller asks before starting one.
  */
 class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
 
@@ -52,6 +55,9 @@ class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
     var lastError: String? = null
         private set
 
+    /** Backoff of the periodic (calibration and preview) uploads; snapshots neither wait nor count. */
+    val backoff = UploadBackoff()
+
     init {
         repeat(poolSize) { pool.add(ByteArray(0)) }
     }
@@ -78,13 +84,16 @@ class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
             return false
         }
         exec.execute {
+            val periodic = job.kind != Kind.SNAPSHOT
             try {
                 upload(job)
                 sent.incrementAndGet()
                 lastError = null
+                if (periodic) backoff.onSuccess()
             } catch (e: Exception) {
                 failed.incrementAndGet()
                 lastError = e.message
+                if (periodic) backoff.onFailure(SystemClock.elapsedRealtime())
                 if (failed.get() % 20 == 1L) Log.w(TAG, "upload failed: ${e.message}")
             } finally {
                 recycle(job.nv21)
@@ -117,6 +126,7 @@ class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
             val code = conn.responseCode
             if (code !in 200..299) {
                 // e.g. 409 "capture timestamps do not match the hub clock": dropped, never retried
+                // (repeated failures make the caller back off, see `backoff`)
                 val msg = try {
                     conn.errorStream?.bufferedReader()?.use { r ->
                         val cb = CharArray(300)

@@ -524,6 +524,65 @@ async def test_cli_help_and_misc_commands(tmp_path: Path, capsys: pytest.Capture
     assert main(["--data-dir", str(tmp_path), "config"]) == 2
 
 
+def test_cli_help_texts_and_replay_by_name(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    from kifive_hub.cli import main, replay_path
+    from kifive_hub.recorder import RecordingWriter
+
+    assert main([]) == 0
+    out = capsys.readouterr().out
+    assert "kifive-hub run --mode track" in out and "calibration.json is not changed" in out
+    for cmd, text in (("sim", "--save-gt"), ("board", "kifive_charuco_<paper>_<cols>x<rows>_<square>mm"),
+                      ("replay", ".kfrec may be left out")):
+        with pytest.raises(SystemExit):
+            main([cmd, "--help"])
+        assert text in " ".join(capsys.readouterr().out.split()), cmd
+    # `kifive-hub replay NAME`: NAME, recordings/NAME or recordings/NAME.kfrec
+    rdir = tmp_path / "recordings"
+    RecordingWriter(rdir / "take1.kfrec", {"layout_id": 1}).close()
+    assert replay_path("take1", rdir) == rdir / "take1.kfrec"
+    assert replay_path("take1.kfrec", rdir) == rdir / "take1.kfrec"
+    assert replay_path(str(rdir / "take1.kfrec"), rdir) == rdir / "take1.kfrec"
+    assert replay_path("take2", rdir) == Path("take2")
+    assert main(["--data-dir", str(tmp_path), "replay", "take1", "--info"]) == 0
+    assert json.loads(capsys.readouterr().out)["path"] == str(rdir / "take1.kfrec")
+
+
+async def test_sim_install_gt_does_not_replace_the_saved_calibration(tmp_path: Path) -> None:
+    """`kifive-hub sim --install-gt` gives a running hub the true calibration for that run only (the
+    operator's calibration.json stays, Revert goes back to it); `--save-gt` also saves it."""
+    cfg = hub_config(tmp_path / "hub")
+    own = Simulator(SimConfig(phones=2, seed=11)).ground_truth()
+    own.save(cfg.calibration_path)
+    before = cfg.calibration_path.read_bytes()
+    seed, t0 = 3, now_ns()
+    gt = Simulator(SimConfig(seed=seed, t0_ns=t0)).ground_truth()
+    app = HubApp(cfg, persist_settings=False)
+    await app.start()
+    try:
+        for flag, source in (("--install-gt", "uploaded"), ("--save-gt", "file")):
+            proc = await start_sim(app.udp.port, tmp_path / "sim", seed, t0, 30, flag, "--board-step", "none")
+            try:
+                for _ in range(200):
+                    if app.calibration_summary()["source"] == source and app.engine.calibration.device_ids == gt.device_ids:
+                        break
+                    await asyncio.sleep(0.1)
+            finally:
+                out = await stop_proc(proc)
+            assert app.calibration_summary()["source"] == source and app.engine.calibration.device_ids == gt.device_ids, out
+            if flag == "--install-gt":
+                assert "ground-truth calibration installed on the hub (not saved)" in out
+                assert cfg.calibration_path.read_bytes() == before
+                assert not (cfg.calibration_path.parent / "calibration_backups").exists()
+                assert (await app.calibration_action("revert"))["calibrated"]
+                assert app.engine.calibration.device_ids == own.device_ids
+            else:
+                assert "and saved as its calibration.json" in out
+                assert Calibration.load(cfg.calibration_path).device_ids == gt.device_ids
+                assert [f["kind"] for f in app.calibration_files()] == ["current", "backup"]
+    finally:
+        await app.stop()
+
+
 # ============================================================================================ 4 floor from feet + refine
 async def test_floor_from_feet_and_keypoint_refinement(tmp_path: Path) -> None:
     """Tracking-based calibration steps: the floor plane from walking (SPEC 9 step 3, alternative)

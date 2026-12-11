@@ -17,9 +17,13 @@
 ``POST /api/calibration/{action}``     wizard actions: ``step`` (``{"step": ...}``),
                                        ``intrinsics``, ``extrinsics``, ``floor`` (board),
                                        ``feet``, ``refine``, ``cancel_capture``, ``apply``,
-                                       ``save``, ``revert``, ``reset``
+                                       ``save``, ``revert``, ``reset``, ``load``
+                                       (``{"calibration": {...}}`` or ``{"file": name}``,
+                                       optional ``"save": true``)
 ``GET /api/calibration/overlay/{id}``  ChArUco corners of a phone's latest detection
 ``GET /api/calibration/file``          the calibration in use as ``calibration.json``
+``GET /api/calibration/files``         ``calibration.json`` and its backups (newest first),
+                                       the names ``load`` accepts as ``file``
 ``GET /api/recordings``                ``.kfrec`` files in the recordings directory
 ``GET /api/config``                    effective configuration (read only)
 ``GET /models/index.json``             model catalogue of the models present (SPEC 5.2)
@@ -36,6 +40,7 @@ run as hub tasks: closing the dashboard does not cancel a running calibration st
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -216,6 +221,14 @@ async def api_calibration_action(request: web.Request) -> web.Response:
     return _json(res, status=200 if res.get("ok", False) else 400)
 
 
+async def api_calibration_files(request: web.Request) -> web.Response:
+    from ..app import jsonable
+
+    hub = _hub(request)
+    files = await asyncio.get_running_loop().run_in_executor(None, hub.calibration_files)
+    return _json(jsonable({"path": str(hub.cfg.calibration_path), "files": files}))
+
+
 async def api_calibration_overlay(request: web.Request) -> web.Response:
     from ..app import jsonable
 
@@ -272,6 +285,7 @@ def create_app(hub: HubApp) -> web.Application:
     r.add_post("/api/command", api_command)
     r.add_get("/api/calibration", api_calibration)
     r.add_get("/api/calibration/file", api_calibration_file)
+    r.add_get("/api/calibration/files", api_calibration_files)
     r.add_get("/api/calibration/overlay/{device_id}", api_calibration_overlay)
     r.add_post("/api/calibration/{action}", api_calibration_action)
     r.add_get("/api/recordings", api_recordings)

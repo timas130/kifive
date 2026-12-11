@@ -424,7 +424,9 @@ def build_arg_parser(parser: argparse.ArgumentParser | None = None) -> argparse.
     p.add_argument("--marker-mm", type=float, default=None, help="marker size in mm (default: preset / 0.745 x square)")
     p.add_argument("--dict", dest="dictionary", default="DICT_4X4_50", help="ArUco dictionary (default DICT_4X4_50)")
     p.add_argument("--dpi", type=float, default=300.0, help="bitmap resolution (default 300)")
-    p.add_argument("--out", default=None, help="output path prefix (default kifive_charuco_<paper>)")
+    p.add_argument("--out", default=None,
+                   help="output path prefix (default kifive_charuco_<paper>_<cols>x<rows>_<square>mm, e.g. "
+                        "kifive_charuco_A1_7x5_110mm)")
     p.add_argument("--no-png", action="store_true", help="skip the PNG")
     p.add_argument("--no-pdf", action="store_true", help="skip the PDF")
     return p

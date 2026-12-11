@@ -40,7 +40,10 @@ data class FrameConfig(
     val uploadUrl: String?,
     val timestampRealtime: Boolean,
     val detectorInterval: Int,
-    /** Nominal camera frame period (calibration slot tolerance = half of it). */
+    /**
+     * Camera frame period: measured from the sensor timestamps, else from the configured fps
+     * ([app.kifive.capture.core.camera.FrameIntervalEstimator]; calibration slot tolerance = half of it).
+     */
     val framePeriodNs: Long,
     /** [app.kifive.capture.core.pose.PipelineConfig.emptySceneDetectorMs]. */
     val emptySceneDetectorMs: Long,
@@ -73,6 +76,8 @@ data class ProcStats(
     val uploadsSent: Long = 0,
     val uploadErrors: Long = 0,
     val lastUploadError: String? = null,
+    /** [app.kifive.capture.core.net.UploadBackoff.statusText] while uploads back off, else null. */
+    val uploadBackoff: String? = null,
     val lastError: String? = null,
 )
 
@@ -139,6 +144,8 @@ class FrameProcessor(private val host: Host, private val uploader: JpegUploader)
     private var lastModelMs = 0L
     private var lastCalibMs = 0L
     private var lastPreviewMs = 0L
+    private var backoffMode: PhoneMode? = null
+    private var backoffUrl: String? = null
 
     fun start() {
         if (running) return
@@ -317,6 +324,12 @@ class FrameProcessor(private val host: Host, private val uploader: JpegUploader)
     }
 
     private fun maybeUpload(cfg: FrameConfig, planes: YuvPlanes, info: CaptureInfo) {
+        // failures in another mode or with another hub say nothing about the next upload
+        if (cfg.mode != backoffMode || cfg.uploadUrl != backoffUrl) {
+            backoffMode = cfg.mode
+            backoffUrl = cfg.uploadUrl
+            uploader.backoff.reset()
+        }
         val url = cfg.uploadUrl ?: return
         val now = SystemClock.elapsedRealtime()
         var slot: Long? = null
@@ -326,7 +339,7 @@ class FrameProcessor(private val host: Host, private val uploader: JpegUploader)
                 val off = host.hubClockOffsetNs()
                 if (off != null) {
                     // synchronised with the other phones: the frame of each hub-time slot; a slot
-                    // whose frame cannot be uploaded (uploader busy) is skipped, never retried
+                    // whose frame cannot be uploaded (uploader busy, backing off) is skipped, never retried
                     val k = calibSlots.pick(info.effectiveTsNs, off, cfg.calibIntervalMs * 1_000_000L, cfg.framePeriodNs) ?: return
                     calibSlots.consume(k)
                     slot = k
@@ -339,6 +352,8 @@ class FrameProcessor(private val host: Host, private val uploader: JpegUploader)
                 now - lastPreviewMs >= cfg.previewIntervalMs -> JpegUploader.Kind.PREVIEW
             else -> return
         }
+        // a hub that keeps refusing uploads (e.g. 409, timestamps not on its clock) gets fewer
+        if (kind != JpegUploader.Kind.SNAPSHOT && !uploader.backoff.allow(now)) return
         if (!uploader.isIdle) return
         val w = planes.width
         val h = planes.height
@@ -389,14 +404,16 @@ class FrameProcessor(private val host: Host, private val uploader: JpegUploader)
             ProcStats(
                 cameraFps = cameraFps, processedFps = procFps, inferMs = inferEma, poseMs = poseEma, detMs = detLast,
                 dropped = dropped, framesSent = framesSent, uploadsSent = uploader.sent.get(),
-                uploadErrors = uploader.failed.get(), lastUploadError = uploader.lastError, lastError = lastError,
+                uploadErrors = uploader.failed.get(), lastUploadError = uploader.lastError,
+                uploadBackoff = uploader.backoff.statusText(now), lastError = lastError,
             ),
         )
     }
 
     /** Stats while no frames flow (camera stopped): rates decay to 0. */
     fun idleStats(): ProcStats = ProcStats(dropped = dropped, framesSent = framesSent, uploadsSent = uploader.sent.get(),
-        uploadErrors = uploader.failed.get(), lastUploadError = uploader.lastError, lastError = lastError)
+        uploadErrors = uploader.failed.get(), lastUploadError = uploader.lastError,
+        uploadBackoff = uploader.backoff.statusText(SystemClock.elapsedRealtime()), lastError = lastError)
 
     companion object {
         const val TAG = "kifive.proc"
