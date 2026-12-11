@@ -100,15 +100,17 @@ CI APK installs over an older one, and a self-built APK (1) does not install ove
 (uninstall first). `versionName` is `baseVersionName` from `app/build.gradle.kts`;
 `-Pkifive.versionName=X` replaces it and `-Pkifive.versionSuffix=S` appends to it (CI:
 `-ci.<run>+<commit>`, and the tag's version for a tag `v*`). The phone shows it in Settings and
-sends it in STATUS (`app_version`, shown by the hub).
+sends it in STATUS (`app_version`; the dashboard shows it under each phone).
 
 **CI** (`.github/workflows/ci.yml`, job *Android app*) runs the unit tests with the real models,
 builds both APKs and lint, checks each APK with `.github/scripts/check_apk.sh` (signed with the
-public key, the run's versionCode, not debuggable, licence files present) and uploads
-`kifive-capture-<version>.apk`, `kifive-capture-<version>-debug.apk` and the R8 mapping as run
-artifacts. A pushed tag `v1.2.3` builds version `1.2.3` and, when every job passes, publishes a
-GitHub release with the APK and its mapping (job *GitHub release*; a tag with a `-`, such as
-`v1.3.0-beta.1`, makes a pre-release):
+public key, the run's versionCode, not debuggable, licence files present), checks with
+`.github/scripts/check_r8_keep.py` that R8 kept every ONNX Runtime class and member of the
+debug APK, and uploads `kifive-capture-<version>.apk`, `kifive-capture-<version>-debug.apk` and
+the R8 mapping as run artifacts (kept 90 days). A pushed tag `v1.2.3` builds version `1.2.3` and,
+when every job passes, publishes a GitHub release with all three (job *GitHub release*; a tag
+with a `-`, such as `v1.3.0-beta.1`, makes a pre-release). Set `baseVersionName` to the tag's
+version first, so later CI builds are labelled after it:
 
 ```bash
 git tag v0.1.0 && git push origin v0.1.0
@@ -156,9 +158,11 @@ adb install -r app/build/outputs/apk/release/app-release.apk   # or a kifive-cap
 adb logcat -s kifive kifive.camera kifive.ort kifive.models kifive.udp kifive.proc onnxruntime
 ```
 
-If Android refuses the update (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`: an app from before the
-public key; `INSTALL_FAILED_VERSION_DOWNGRADE`: a lower versionCode), uninstall it first
-(`signing/README.md`).
+If Android refuses the update with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, the installed app was
+built before the public key: uninstall it once. That resets the phone's settings and its
+`device_id`, so the hub needs it calibrated again (`signing/README.md`). With
+`INSTALL_FAILED_VERSION_DOWNGRADE` the APK has a lower versionCode than the installed one: build
+it with `-Pkifive.versionCode=1000000` instead of uninstalling.
 
 1. Allow the camera. The screen stays on; the camera runs while the app is in the foreground.
 2. Start the hub on the PC (same Wi-Fi). The phone listens for its beacon (UDP 39501) and

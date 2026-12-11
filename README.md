@@ -163,9 +163,10 @@ Verified automatically (GitHub Actions CI, `.github/workflows/ci.yml`, on every 
 * **Android:** `:core` unit tests on the JVM (golden packets, bit-exact pose2d fixtures, the real
   RTMW + YOLOX models through desktop ONNX Runtime); `:app` builds and passes lint. Every run
   publishes the app as `kifive-capture-<version>.apk` (release build, R8) and
-  `kifive-capture-<version>-debug.apk`, checked to be signed with the public kifive key and not
-  debuggable; a tag `v1.2.3` also creates a GitHub release with the APK. The R8 build is checked
-  for the ONNX Runtime classes its native code needs, but has not run on a phone yet.
+  `kifive-capture-<version>-debug.apk` (no R8), checked to be signed with the public kifive key
+  and not debuggable, and the R8 build to keep every ONNX Runtime class and member that its
+  native code looks up by name; a tag `v1.2.3` also creates a GitHub release with both APKs. The
+  R8 build has not run on a phone yet.
 * **Unreal:** the pure C++ core (KFLL decoding against golden vectors and hub-produced fixtures,
   fuzzing, retarget math incl. the UE5 Mannequin reference pose) with GCC and Clang (sanitizers),
   Apple Clang and MSVC.

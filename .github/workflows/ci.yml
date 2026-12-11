@@ -3,8 +3,8 @@ name: CI
 on:
   push:
     branches: [main, "claude/**"]
-    # A tag v1.2.3 also publishes a GitHub release with the APK (job "release").
-    tags: ["v*"]
+    # A tag v1.2.3 also publishes a GitHub release with the APKs (job "release").
+    tags: ["v[0-9]*"]
   pull_request:
   workflow_dispatch:
 
@@ -144,6 +144,7 @@ jobs:
         working-directory: android
     outputs:
       release-apk: ${{ steps.apks.outputs.release-apk }}
+      debug-apk: ${{ steps.apks.outputs.debug-apk }}
       release-mapping: ${{ steps.apks.outputs.release-mapping }}
     steps:
       - uses: actions/checkout@v6
@@ -167,6 +168,8 @@ jobs:
       - name: App version
         # versionCode: the run number (a re-run keeps it). versionName: the tag for v* tags
         # (v1.2.3 -> 1.2.3), otherwise the version in app/build.gradle.kts + "-ci.<run>+<commit>".
+        # On pull_request runs the commit is the merge commit that was checked out and built
+        # (refs/pull/N/merge), not the PR's head.
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             name_arg="-Pkifive.versionName=${GITHUB_REF_NAME#v}"
@@ -189,6 +192,9 @@ jobs:
           set -o pipefail
           ../.github/scripts/check_apk.sh app/build/outputs/apk/release/app-release.apk "$GITHUB_RUN_NUMBER" | tee check.log
           ../.github/scripts/check_apk.sh app/build/outputs/apk/debug/app-debug.apk "$GITHUB_RUN_NUMBER" | tee -a check.log
+          # R8 must keep everything ONNX Runtime's native code looks up by name (proguard-rules.pro).
+          python3 ../.github/scripts/check_r8_keep.py app/build/outputs/apk/debug/app-debug.apk \
+            app/build/outputs/apk/release/app-release.apk | tee -a check.log
           version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["elements"][0]["versionName"])' \
             app/build/outputs/apk/release/output-metadata.json)
           mkdir -p dist
@@ -198,13 +204,16 @@ jobs:
           gzip -9 -c app/build/outputs/mapping/release/mapping.txt > "dist/kifive-capture-$version-mapping.txt.gz"
           {
             echo "release-apk=kifive-capture-$version.apk"
+            echo "debug-apk=kifive-capture-$version-debug.apk"
             echo "release-mapping=kifive-capture-$version-mapping.txt.gz"
           } >> "$GITHUB_OUTPUT"
           {
             echo "### Capture app $version (versionCode $GITHUB_RUN_NUMBER)"
             echo
             echo "Install \`kifive-capture-$version.apk\` from this run's artifacts (\`-debug.apk\`: the same app without R8)."
-            echo "Both are signed with the public kifive key and install over any earlier kifive APK from CI."
+            echo "Both are signed with the public kifive key and install over any earlier APK signed with it."
+            echo "An app signed with another key (any build from before the key was added, such as the old"
+            echo "\`kifive-capture-debug-apk\` artifact) must be uninstalled once first: docs/SETUP.md section 5.1."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Report failures
         if: failure()
@@ -231,10 +240,10 @@ jobs:
       - name: Upload the debug APK
         uses: actions/upload-artifact@v7
         with:
-          path: android/dist/kifive-capture-*-debug.apk
+          path: android/dist/${{ steps.apks.outputs.debug-apk }}
           archive: false
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 90
       - name: Upload the R8 mapping
         uses: actions/upload-artifact@v7
         with:
@@ -285,6 +294,10 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: ${{ needs.android.outputs.release-apk }}
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.android.outputs.debug-apk }}
           path: dist
       - uses: actions/download-artifact@v8
         with:

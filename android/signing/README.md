@@ -25,13 +25,25 @@ Android installs an update only if it is signed with the same key as the install
 this key existed, each build was signed with the debug key of the computer that built it, and
 every CI runner made a new one. So each CI APK could only be installed after uninstalling the
 previous one. Now any kifive APK installs over any other, as long as its `versionCode` is not
-lower. CI uses the run number as the `versionCode`; local builds use 1.
+lower, and an update keeps the app's settings and its `device_id`. CI uses the run number as the
+`versionCode`; local builds use 1 (`-Pkifive.versionCode=N` sets another).
 
-Once, when you move from an APK signed with an older key (any kifive APK built before 2026-12-11),
-Android refuses the update with `INSTALL_FAILED_UPDATE_INCOMPATIBLE` ("App not installed").
-Uninstall kifive capture first. This removes the phone's settings (hub address, camera choice)
-and its compiled-model cache, which is rebuilt on the next start. Calibrations are kept on the
-hub.
+**Once**, when you move from an APK signed with another key, Android refuses the update with
+`INSTALL_FAILED_UPDATE_INCOMPATIBLE` ("App not installed"). That is every kifive APK built before
+this key was added: the old `kifive-capture-debug-apk` CI artifacts and any APK you built
+yourself before then (`apksigner verify --print-certs` shows a certificate other than
+`f0a34a14...`). Uninstall kifive capture first. The uninstall deletes the app's data:
+
+* its settings (hub address, phone name, camera, focus lock, exposure, model choice): set them
+  again;
+* its `device_id`, a random number made on first start, so the hub sees **a new phone**. The hub
+  keeps calibrations, dashboard names and `[phones.overrides."<device_id>"]` entries in
+  `hub.toml` by `device_id`, so they no longer apply. Calibrate again (docs/SETUP.md section 8).
+  When every phone was reinstalled, run the full calibration, not section 8.7, which needs
+  unmoved, calibrated phones. Move any per-phone overrides to the new ids (the app's Settings
+  show the full id);
+* its downloaded models and compiled-model cache: they come back from the hub on their own (the
+  first NPU start compiles again, which takes a while).
 
 ## Check an APK's signer
 
@@ -41,7 +53,14 @@ $ANDROID_HOME/build-tools/37.0.0/apksigner verify --print-certs kifive-capture-*
 
 ## Using your own key instead
 
-Create a key (`keytool -genkeypair -keystore my.p12 -storetype PKCS12 -alias kifive -keyalg RSA
--keysize 4096 -validity 10000`) and keep it out of the repository. Then point the
-`kifivePublic` signing config in `app/build.gradle.kts` at that key, and update
-`kifive-public.cert-sha256` for CI. Changing keys means uninstalling the app on every phone once.
+The build and CI expect this key. To sign with a private key instead:
+
+* Keep the key out of the repository. Give it to CI as a repository secret (for example the
+  keystore in base64), decode it in the Android job before Gradle runs, and have
+  `app/build.gradle.kts` read its path and passwords from Gradle properties or environment
+  variables. Without that, the APK steps fail on CI (Gradle: "Keystore file ... not found").
+  Pull requests from forks get no secrets: let them fall back to this public key.
+* Put the new certificate's SHA-256 into `kifive-public.cert-sha256`, or make
+  `.github/scripts/check_apk.sh` accept the key that was actually used.
+* Every phone needs one uninstall, with everything listed above: new `device_id`s and a full
+  calibration.

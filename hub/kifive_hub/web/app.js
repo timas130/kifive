@@ -233,7 +233,7 @@ function phoneRow(p) {
     key: p.device_id, cls: p.online ? "" : "offline",
     cells: [
       [`<b>${esc(p.name)}</b> <span class="muted mono small">${id.slice(-6)}</span><br>
-        <span class="muted small">${esc(p.device_model || "")} ${size}${rot}${p.addr ? " - " + esc(p.addr) : ""}</span>${timing}${warns}`, ""],
+        <span class="muted small">${esc(p.device_model || "")} ${size}${rot}${p.addr ? " - " + esc(p.addr) : ""}${p.app_version ? " - app " + esc(p.app_version) : ""}</span>${timing}${warns}`, ""],
       [`${pill(p.online ? state : "offline", stateCls)}${want && want !== state && p.online ? ` <span class="muted small">&rarr; ${esc(want)}</span>` : ""}`, ""],
       [fmt(p.fps, 1), "num"],
       [fmt(p.infer_ms, 1), "num"],

@@ -379,14 +379,20 @@ adb install -r kifive-capture-<version>.apk     # or app\build\outputs\apk\relea
 
 Every kifive APK, downloaded or built anywhere, is signed with the same public key
 (`android/signing/README.md`), so a newer one installs over an older one and keeps the phone's
-settings. Two exceptions need an uninstall first (Android says *"App not installed"*, adb
-`INSTALL_FAILED_UPDATE_INCOMPATIBLE` or `INSTALL_FAILED_VERSION_DOWNGRADE`):
+settings and its `device_id`. Android refuses an install (*"App not installed"*) in two cases:
 
-* **An app from before 2026-12-11**, which was signed with another key. This happens once.
-  Uninstalling resets the phone's settings and gives it a new `device_id`, so the hub sees a new
-  phone: calibrate it again (section 8). Later reinstalls keep the `device_id`.
-* **An older version over a newer one.** CI APKs are numbered by run (`versionCode`); APKs you
-  build yourself are number 1, so a self-built APK does not install over a downloaded one.
+* **The installed app is signed with another key** (adb: `INSTALL_FAILED_UPDATE_INCOMPATIBLE`):
+  any kifive APK built before the public key was added, such as the old
+  `kifive-capture-debug-apk` CI artifact. This happens once. Uninstall kifive capture, then
+  install. The uninstall resets the phone's settings (hub address, name, camera, focus lock,
+  exposure) and gives it a new `device_id`, so the hub sees a new, uncalibrated phone: set the
+  phone up again (section 6) and calibrate (section 8; when all phones were reinstalled, the full
+  calibration, not 8.7). Per-phone entries in `hub.toml` (`[phones.overrides."<device_id>"]`)
+  need the new id, shown in full in the app's Settings.
+* **The APK has a lower `versionCode`** (adb: `INSTALL_FAILED_VERSION_DOWNGRADE`). CI APKs are
+  numbered by run; APKs you build yourself are number 1, so a self-built APK does not install
+  over a downloaded one. Build it with a higher number instead of uninstalling:
+  `.\gradlew.bat -Pkifive.versionCode=1000000 :app:assembleRelease`.
 
 ### 5.2 Permissions
 
@@ -920,7 +926,7 @@ Set it up:
 
 | Symptom | Cause and fix |
 |---|---|
-| **"App not installed"** when installing kifive capture (adb: `INSTALL_FAILED_UPDATE_INCOMPATIBLE` or `INSTALL_FAILED_VERSION_DOWNGRADE`) | The installed app is signed with another key (an app from before 2026-12-11) or is a newer version (a self-built APK over a downloaded one). Uninstall kifive capture and install again (5.1). After the key change the phone has a new `device_id`: calibrate it again. |
+| **"App not installed"** when installing kifive capture (adb: `INSTALL_FAILED_UPDATE_INCOMPATIBLE` or `INSTALL_FAILED_VERSION_DOWNGRADE`) | `UPDATE_INCOMPATIBLE`: the installed app is signed with another key (built before the public key was added): uninstall it once, set the phone up again and calibrate it (5.1: it gets a new `device_id`). `VERSION_DOWNGRADE`: the APK is older than the installed one (a self-built APK over a CI APK): build with `-Pkifive.versionCode=1000000` (5.1). |
 | **Phones do not find the hub** (no hub in *Connect*) | Phones and PC on the same router/SSID? Client/AP isolation or a guest network blocks broadcasts. Android 17: local network permission (*Allow*). The beacon goes to `255.255.255.255` and each interface's broadcast address (on Windows the hub assumes /24 subnets); if the phones still do not see it, add the network's broadcast address, e.g. `beacon_targets = ["192.168.50.255"]`, to `[network]`. You can always enter the PC's address manually (*Connect* > *Hub address*). |
 | Phone shows the hub but stays `connecting to ...` / `(waiting for CONFIG)`, dashboard shows no phone | The PC firewall blocks UDP 39500 inbound (the beacon is outbound, so it still gets through): section 3.2, check for a python.exe *block* rule. |
 | Dashboard shows the phone, but no previews / calibration uploads (`upload: ...` on the phone) | TCP 39580 blocked by the firewall, or the hub advertises the wrong address: set `advertise_host = "<PC address>"` in `[network]`. |

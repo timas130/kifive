@@ -1,10 +1,8 @@
 package app.kifive.capture
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
-import android.provider.Settings.Secure
 import androidx.core.content.edit
 import app.kifive.capture.core.protocol.DeviceId
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -86,7 +84,7 @@ data class Settings(
 /** SharedPreferences-backed settings with a [StateFlow] for the UI. */
 class AppSettings(context: Context) {
     private val prefs: SharedPreferences = context.getSharedPreferences("kifive", Context.MODE_PRIVATE)
-    private val _flow = MutableStateFlow(load(context))
+    private val _flow = MutableStateFlow(load())
     val flow: StateFlow<Settings> = _flow.asStateFlow()
     val current: Settings get() = _flow.value
 
@@ -98,12 +96,10 @@ class AppSettings(context: Context) {
         _flow.value = n
     }
 
-    private fun load(context: Context): Settings {
+    private fun load(): Settings {
         var id = DeviceId.parse(prefs.getString(K_DEVICE_ID, "") ?: "")
         if (id == null || id == 0L) {
-            // Same id after an uninstall and reinstall (DeviceId.fromAndroidId), so the hub still
-            // knows the phone and its calibration; random only if Android gives no ANDROID_ID.
-            id = DeviceId.fromAndroidId(androidId(context)) ?: DeviceId.random()
+            id = DeviceId.random()
             prefs.edit { putString(K_DEVICE_ID, DeviceId.toHex(id)) }
         }
         return Settings(
@@ -133,11 +129,6 @@ class AppSettings(context: Context) {
             sustainedPerformance = prefs.getBoolean("sustained_performance", false),
         )
     }
-
-    // ANDROID_ID is app-scoped (per signing key) since Android 8 and only hashed into device_id.
-    @SuppressLint("HardwareIds")
-    private fun androidId(context: Context): String? =
-        runCatching { Secure.getString(context.contentResolver, Secure.ANDROID_ID) }.getOrNull()
 
     private fun save(s: Settings) {
         prefs.edit {
