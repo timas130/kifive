@@ -11,10 +11,12 @@ with ``--loop``), an inference thread always takes the newest frame (older frame
 like ``acquireLatestImage`` on the phone), and JPEG encoding runs in a worker thread; the asyncio
 loop does the networking.
 
-Timing: the phone clock is this PC's ``time.monotonic_ns``; a frame's capture timestamp is the
-time ``read()`` returned minus ``capture_latency_ms`` (USB transfer + driver, default 30 ms; the
-exposure is unknown, so ``exposure_ns`` and ``rolling_skew_ns`` are 0). Webcam timing is far less
-precise than Camera2's sensor timestamps; expect more fusion jitter than with phones.
+Timing: the phone clock is this PC's hub clock (:func:`kifive_hub.clock.now_ns`, high resolution
+on every platform); a frame's capture timestamp is the time ``read()`` returned minus
+``capture_latency_ms`` (USB transfer + driver, default 30 ms; the exposure is unknown, so
+``exposure_ns`` and ``rolling_skew_ns`` are 0). Webcam timing is far less precise than Camera2's
+sensor timestamps; expect more fusion jitter than with phones. In calibrate mode the uploads follow
+the hub-time slots like a phone's (``X-KF-Slot``, SPEC 9 step 2).
 
 Models: the CONFIG's ``model_id`` is used when it is present in the local data dir; otherwise it
 is downloaded from the hub (``GET /models/{id}/...``, sha256-checked) like a phone does, falling
@@ -39,6 +41,8 @@ import numpy as np
 
 from . import models as M
 from . import protocol as P
+from .clock import now_ns, now_s
+from .config import DEFAULT_DATA_DIR
 from .net.phone import PhoneClient
 
 __all__ = ["VirtualPhoneConfig", "VirtualPhone", "default_device_id"]
@@ -61,7 +65,7 @@ class VirtualPhoneConfig:
     name: str = ""
     device_id: str = ""
     model_id: str = M.DEFAULT_MODEL_ID     # used until / unless the hub's CONFIG names another local model
-    data_dir: Path = Path("~/.kifive")
+    data_dir: Path = DEFAULT_DATA_DIR             # the hub's default data dir (models)
     upright_deg: float = 0.0              # rotation that makes the person upright (SPEC 4.7)
     loop: bool = False                    # loop a video file
     capture_latency_ms: float = 30.0
@@ -77,7 +81,7 @@ class VirtualPhone(PhoneClient):
         self.vcfg = cfg
         did = cfg.device_id or default_device_id(cfg.source)
         name = cfg.name or (f"Webcam {cfg.source}" if cfg.source.isdigit() else Path(cfg.source).stem)
-        super().__init__(did, name, cfg.hub, clock_ns=time.monotonic_ns, net=None, device_model="pc-camera",
+        super().__init__(did, name, cfg.hub, clock_ns=now_ns, net=None, device_model="pc-camera",
                          soc="cpu")
         self.data_dir = Path(cfg.data_dir).expanduser()
         self._cap: cv2.VideoCapture | None = None
@@ -125,7 +129,7 @@ class VirtualPhone(PhoneClient):
     def _capture_thread(self) -> None:
         is_file = not self.vcfg.source.isdigit()
         period = 1.0 / max(self.cap_fps, 1.0)
-        next_t = time.monotonic()
+        next_t = now_s()
         seq = 0
         lat_ns = int(self.vcfg.capture_latency_ms * 1e6)
         while not self._stop.is_set():
@@ -134,12 +138,12 @@ class VirtualPhone(PhoneClient):
                 time.sleep(0.05)
                 continue
             if is_file:
-                delay = next_t - time.monotonic()
+                delay = next_t - now_s()
                 if delay > 0:
                     time.sleep(delay)
-                next_t = max(next_t + period, time.monotonic() - period)
+                next_t = max(next_t + period, now_s() - period)
             ok, img = cap.read()
-            t = time.monotonic_ns()
+            t = now_ns()
             if not ok:
                 if is_file and self.vcfg.loop:
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -291,8 +295,10 @@ class VirtualPhone(PhoneClient):
                 kind, interval = "calib", float(self.cfg("calib_interval_ms", 250))
             elif mode == "preview" or (mode == "track" and float(self.cfg("preview_interval_ms", 500)) > 0):
                 kind, interval = "preview", max(50.0, float(self.cfg("preview_interval_ms", 500)))
-            now = time.monotonic_ns()
-            if kind is None or (kind != "snapshot" and now - last_ns < interval * 1e6) or self._upload_busy:
+            slotted = kind == "calib" and self.hub_offset_ns() is not None
+            now = now_ns()
+            if kind is None or (kind != "snapshot" and not slotted and now - last_ns < interval * 1e6) \
+                    or self._upload_busy:
                 await asyncio.sleep(0.02)
                 continue
             fr = await loop.run_in_executor(None, self.latest_frame, last_seq, 0.2)
@@ -300,6 +306,13 @@ class VirtualPhone(PhoneClient):
                 continue
             seq, ts, img = fr
             last_seq, last_ns = seq, now
+            slot = None
+            if slotted:
+                # synchronised uploads: only the frame of a new hub-time slot (SPEC 9 step 2)
+                slot = self.calib_slot(ts, 1e9 / max(self.cap_fps, 1.0))
+                if slot is None:
+                    continue
+                self.last_calib_slot = slot
             if kind == "snapshot":
                 self._snapshot = False
             maxw = int(self.cfg("preview_max_width", 640)) if kind == "preview" else 0
@@ -317,7 +330,7 @@ class VirtualPhone(PhoneClient):
             self._upload_busy = True
             try:
                 jpeg = await loop.run_in_executor(None, encode)
-                await self.upload_jpeg(jpeg, kind, ts, 0, 0, seq)
+                await self.upload_jpeg(jpeg, kind, ts, 0, 0, seq, slot=slot)
             except Exception as e:
                 log.debug("virtual phone upload failed: %s", e)
             finally:
@@ -343,7 +356,7 @@ class VirtualPhone(PhoneClient):
                 "backend": "cpu", "loaded": pose is not None}
 
     def stats_info(self) -> dict:
-        now = time.monotonic_ns()
+        now = now_ns()
         self._sent_times = [t for t in self._sent_times if now - t < 2e9]
         st = self._sent_times
         fps = (len(st) - 1) / ((st[-1] - st[0]) / 1e9) if len(st) > 2 and st[-1] > st[0] else 0.0

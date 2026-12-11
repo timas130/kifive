@@ -11,6 +11,9 @@ PC "virtual phone" (``virtual_phone.py``) only add their camera:
 * COMMAND: ``set_name`` is handled here, everything else goes to :meth:`on_command`;
 * SYNC_PING -> SYNC_PONG with ``t_phone_recv`` taken on receipt and ``t_phone_send`` right before
   sending, both from the phone clock ``clock_ns`` (``elapsedRealtimeNanos`` on Android);
+* the phone's estimate of hub time from the pings (:meth:`hub_estimate`) and the hub-time slot of
+  calibrate-mode uploads (:meth:`calib_slot`, SPEC 9 step 2): every phone uploads the frame
+  nearest to the same hub-time grid, so the hub can group the uploads of one board pose;
 * :meth:`upload_jpeg` posts calibration / preview / snapshot JPEGs with the ``X-KF-*`` headers;
 * :func:`discover_hub` listens for the hub BEACON on UDP 39501.
 
@@ -27,18 +30,23 @@ import json
 import logging
 import random
 import socket
-import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from .. import protocol as P
+from ..clock import now_ns
+from .udp import make_udp_socket
 
 __all__ = ["MODES", "NetSim", "PhoneClient", "discover_hub", "parse_hub_address"]
 
 log = logging.getLogger(__name__)
 
 MODES = ("idle", "preview", "track", "calibrate")
+
+#: Pings over which the phone takes its hub-time estimate (SPEC 9 step 2).
+SLOT_PINGS = 64
 
 
 @dataclass
@@ -111,7 +119,7 @@ class PhoneClient(asyncio.DatagramProtocol):
     """Base class of software phones (see module docstring)."""
 
     def __init__(self, device_id: str, name: str, hub: tuple[str, int], *,
-                 clock_ns: Callable[[], int] = time.monotonic_ns, net: NetSim | None = None,
+                 clock_ns: Callable[[], int] = now_ns, net: NetSim | None = None,
                  device_model: str = "kifive-sim", soc: str = "none", app_version: str = "0.1.0",
                  status_interval_s: float = 1.0) -> None:
         self.device_id = P.device_id_from_int(P.device_id_to_int(device_id))
@@ -139,12 +147,17 @@ class PhoneClient(asyncio.DatagramProtocol):
         self.commands: list[dict] = []
         self.uploads_ok = 0
         self.uploads_failed = 0
+        self._ping_offsets: deque[int] = deque(maxlen=SLOT_PINGS)   # t_phone_recv - t_hub_send per ping
+        self.last_calib_slot: int | None = None
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
-        self.transport, _ = await loop.create_datagram_endpoint(lambda: self, local_addr=("0.0.0.0", 0))
-        self.local_port = int(self.transport.get_extra_info("sockname")[1])
+        # on Windows an ICMP port unreachable (HELLO sent before the hub runs) must not stop the
+        # read loop: make_udp_socket disables those reports
+        sock = make_udp_socket("0.0.0.0", 0, rcvbuf=0)
+        self.transport, _ = await loop.create_datagram_endpoint(lambda: self, sock=sock)
+        self.local_port = int(sock.getsockname()[1])
         import aiohttp
 
         self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
@@ -267,6 +280,7 @@ class PhoneClient(asyncio.DatagramProtocol):
             return
         if t_recv is None:
             t_recv = self.clock_ns()
+        self._ping_offsets.append(t_recv - ping.t_hub_send_ns)
         if self.net is None:
             pong = P.SyncPong(self.device_id, ping.seq, ping.t_hub_send_ns, t_recv, self.clock_ns())
             self._raw_send(P.encode_pong(pong))
@@ -330,16 +344,51 @@ class PhoneClient(asyncio.DatagramProtocol):
         v = cam.get(key) if isinstance(cam, dict) else None
         return default if v is None else v
 
+    # ------------------------------------------------------------------ hub time and upload slots
+    def hub_offset_ns(self) -> int | None:
+        """Estimated phone - hub clock offset: the smallest ``t_phone_recv - t_hub_send`` of the
+        last 64 pings (the ping with the least network delay); ``None`` before the first ping."""
+        return min(self._ping_offsets) if self._ping_offsets else None
+
+    def hub_estimate(self, t_phone_ns: int) -> int | None:
+        """Phone time -> estimated hub time (a few ms early: the minimum one-way delay)."""
+        off = self.hub_offset_ns()
+        return None if off is None else int(t_phone_ns) - off
+
+    def calib_interval_ns(self) -> int:
+        return max(1, int(round(float(self.cfg("calib_interval_ms", 250)) * 1e6)))
+
+    def calib_slot(self, t_eff_phone_ns: int, frame_period_ns: float) -> int | None:
+        """The hub-time slot ``k = floor(hub_est(t_eff) / interval + 0.5)`` of a calibrate-mode
+        upload of the frame whose effective capture time is ``t_eff_phone_ns``, when that frame is
+        the one of slot ``k`` (within half a frame period of ``k * interval``) and slot ``k`` is
+        newer than :attr:`last_calib_slot`; else ``None`` (also before the first ping: then the
+        phone uploads on a free-running timer without a slot). The caller sets
+        :attr:`last_calib_slot` to the returned slot whether it uploads or, busy, skips it."""
+        est = self.hub_estimate(t_eff_phone_ns)
+        if est is None:
+            return None
+        interval = self.calib_interval_ns()
+        k = (est + interval // 2) // interval
+        if 2 * abs(est - k * interval) > frame_period_ns:
+            return None
+        if self.last_calib_slot is not None and k <= self.last_calib_slot:
+            return None
+        return int(k)
+
     # ------------------------------------------------------------------ HTTP
     async def upload_jpeg(self, jpeg: bytes, kind: str, capture_ts_ns: int, exposure_ns: int = 0,
-                          skew_ns: int = 0, seq: int = 0) -> bool:
-        """POST ``/api/phones/{device_id}/frame`` (SPEC 5). ``True`` on HTTP 204."""
+                          skew_ns: int = 0, seq: int = 0, slot: int | None = None) -> bool:
+        """POST ``/api/phones/{device_id}/frame`` (SPEC 5). ``True`` on HTTP 204. ``slot``: the
+        hub-time slot of a calibrate-mode upload (``X-KF-Slot``)."""
         if not self.http_base or self._session is None:
             return False
         url = f"{self.http_base}/api/phones/{self.device_id}/frame"
         headers = {"Content-Type": "image/jpeg", "X-KF-Timestamp": str(int(capture_ts_ns)),
                    "X-KF-Exposure": str(int(exposure_ns)), "X-KF-Skew": str(int(skew_ns)),
                    "X-KF-Seq": str(int(seq)), "X-KF-Kind": kind}
+        if slot is not None:
+            headers["X-KF-Slot"] = str(int(slot))
         try:
             async with self._session.post(url, data=jpeg, headers=headers) as r:
                 ok = r.status == 204

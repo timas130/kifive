@@ -41,6 +41,8 @@ from typing import Any
 
 import numpy as np
 
+from .clock import now_s
+
 __all__ = [
     "ModelSpec",
     "CATALOG",
@@ -229,6 +231,13 @@ def split_variant_id(model_id: str) -> tuple[str, str]:
     return model_id, "fp32"
 
 
+def catalog_layout_id(model_id: str) -> int | None:
+    """Keypoint layout of a catalogue model or of its quantized variant (``None``: not in the
+    catalogue, e.g. a model copied in by hand)."""
+    spec = CATALOG.get(split_variant_id(model_id)[0])
+    return None if spec is None else spec.layout_id
+
+
 class ModelFetchError(RuntimeError):
     """Download, extraction, conversion or verification of a model failed."""
 
@@ -347,7 +356,7 @@ def _download(url: str, dest: Path, progress: ProgressFn | None, *, attempts: in
                             break
                         f.write(buf)
                         done += len(buf)
-                        now = time.monotonic()
+                        now = now_s()
                         if now - last_t > 0.1:
                             _report(progress, stage, done, total)
                             last_t = now
@@ -891,7 +900,17 @@ def model_file(data_dir: Path | str, model_id: str, filename: str) -> Path | Non
 
 
 def _default_data_dir() -> Path:
-    return Path(os.environ.get("KIFIVE_DATA_DIR", "kifive-data")).expanduser()
+    """The hub's data dir: ``$KIFIVE_DATA_DIR``, else ``~/.kifive`` (SPEC 5.2 models live there)."""
+    from .config import resolve_data_dir   # local: config imports this module
+
+    return resolve_data_dir(None)
+
+
+def missing_dependency_message(e: ImportError) -> str:
+    """User-facing text for an ImportError of one of the hub's model packages."""
+    name = getattr(e, "name", None) or str(e)
+    return (f"the Python package {name!r} is missing or broken: reinstall the hub "
+            "(pip install -e hub, or pip install onnx 'onnxruntime>=1.30')")
 
 
 def _human(n: float) -> str:
@@ -941,7 +960,8 @@ def cli_main(argv: Sequence[str] | None = None, data_dir: Path | str | None = No
     [--htp-eval N]`` makes the a16w8 QDQ variant ``<base_id>-a16w8`` for the phone NPU
     (:func:`kifive_hub.quantize.quantize`). The data dir is ``--data-dir``, else the
     ``data_dir`` argument (the app passes its configured data dir), else ``$KIFIVE_DATA_DIR``,
-    else ``./kifive-data``. Returns a process exit code.
+    else ``~/.kifive`` (the hub's default). Returns a process exit code; 2 with a hint when onnx /
+    onnxruntime cannot be imported.
     """
     parser = argparse.ArgumentParser(prog="kifive-hub models",
                                      description="Manage the 2D keypoint models served to phones.")
@@ -987,14 +1007,21 @@ def cli_main(argv: Sequence[str] | None = None, data_dir: Path | str | None = No
     p_q.add_argument("--htp-check", nargs="?", const="30,43", default=None, metavar="SOCS",
                      help="also compile the result for the Hexagon HTP of these QNN soc_model "
                           "ids (default 30,43 = v68 Snapdragon 888, v73 8 Gen 2); needs the "
-                          "onnxruntime-qnn wheel")
+                          "onnxruntime-qnn wheel (pip install -e 'hub[qnn]')")
     p_q.add_argument("--htp-eval", type=int, default=None, metavar="N",
                      help="with --htp-check: also run N held-out crops on the x86 HTP "
                           "simulator per SoC (slow, ~4 s per crop)")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     ddir = Path(args.data_dir or data_dir or _default_data_dir())
-    out = sys.stdout
+    try:
+        return _cli_run(args, ddir, sys.stdout)
+    except ImportError as e:
+        sys.stderr.write(f"error: {missing_dependency_message(e)}\n")
+        return 2
+
+
+def _cli_run(args: argparse.Namespace, ddir: Path, out: Any) -> int:
 
     if args.cmd == "quantize":
         return _cli_quantize(args, ddir, out)

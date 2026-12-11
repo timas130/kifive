@@ -10,8 +10,9 @@
    on a raw UDP socket receiving CONFIG / COMMAND.
 
 The simulator runs in its own process (as in real use) so that its timing does not compete with
-the hub's event loop; the actor time origin ``--t0-ns`` is shared (CLOCK_MONOTONIC is system-wide),
-so this process rebuilds the identical ground truth from the same seed.
+the hub's event loop; the actor time origin ``--t0-ns`` is shared (the hub clock,
+``kifive_hub.clock.now_ns``, is system-wide), so this process rebuilds the identical ground truth
+from the same seed.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ import pytest
 from kifive_hub import protocol as P
 from kifive_hub import skeleton as S
 from kifive_hub.app import HubApp
+from kifive_hub.clock import now_ns
 from kifive_hub.calibration.geometry import rot_angle_deg
 from kifive_hub.calibration.store import Calibration
 from kifive_hub.config import HubConfig
@@ -82,7 +84,7 @@ class Listener(asyncio.DatagramProtocol):
         self.packets: list[tuple[int, bytes]] = []
 
     def datagram_received(self, data: bytes, addr) -> None:
-        self.packets.append((time.monotonic_ns(), data))
+        self.packets.append((now_ns(), data))
 
 
 def kfll_decode(data: bytes) -> dict:
@@ -141,7 +143,7 @@ def ue_local_to_world_positions(tr: np.ndarray) -> np.ndarray:
 # ============================================================================================ 1 tracking
 async def test_tracking_end_to_end_with_simulated_phones(tmp_path: Path) -> None:
     seed, duration = 11, 14.0
-    t0 = time.monotonic_ns()
+    t0 = now_ns()
     truth = Simulator(SimConfig(phones=3, seed=seed, t0_ns=t0))           # same seed + t0 as the subprocess
     cfg = hub_config(tmp_path, mode="track")
     truth.write_ground_truth(cfg.calibration_path)
@@ -158,7 +160,7 @@ async def test_tracking_end_to_end_with_simulated_phones(tmp_path: Path) -> None
         proc = await start_sim(app.udp.port, tmp_path, seed, t0, duration)
         await asyncio.wait_for(proc.wait(), duration + 30)
         state = app.state()
-        now = time.monotonic_ns()
+        now = now_ns()
         clock_err = {d: ph.clock.offset_at(now) - truth.phones[i].true_offset_ns(now)
                      for i, d in enumerate(p.device_id for p in truth.phones) for ph in [app.udp.phones[d]]}
         stop = await app.command({"cmd": "record_stop"})
@@ -252,7 +254,7 @@ async def test_tracking_end_to_end_with_simulated_phones(tmp_path: Path) -> None
 # ============================================================================================ 2 calibration
 async def test_calibration_wizard_via_api(tmp_path: Path) -> None:
     seed = 2
-    t0 = time.monotonic_ns()
+    t0 = now_ns()
     gt = Simulator(SimConfig(phones=3, seed=seed, t0_ns=t0)).ground_truth()
     cfg = hub_config(tmp_path, calib_interval_ms=100)
     app = HubApp(cfg, persist_settings=False)
@@ -298,9 +300,13 @@ async def test_calibration_wizard_via_api(tmp_path: Path) -> None:
             # 2. extrinsics: the board is held still at poses through the volume
             s, r = await post("/api/calibration/step", {"step": "extrinsics"})
             assert r["ok"]
-            await wait_for(lambda st: st["extrinsics"]["groups_available"] >= 28
-                           and min(c["frames"]["extrinsics"] for c in st["cameras"].values()) >= 10, 150, "board views")
+            st = await wait_for(lambda st: st["extrinsics"]["groups_available"] >= 28
+                                and min(c["frames"]["extrinsics"] for c in st["cameras"].values()) >= 10, 150,
+                                "board views")
             timings["extrinsics capture"] = time.monotonic() - t_start
+            # the phones upload on the shared hub-time slots (X-KF-Slot): the board poses group by slot
+            assert st["extrinsics"]["slot_groups"] >= 0.8 * st["extrinsics"]["groups_available"], st["extrinsics"]
+            assert all(c["upright_deg"] == 90.0 for c in st["cameras"].values())        # portrait rig
             # 3. floor: the board lies on the floor at the world origin
             s, r = await post("/api/calibration/step", {"step": "floor"})
             await wait_for(lambda st: min(c["frames"]["floor"] for c in st["cameras"].values()) >= 3, 60, "floor frames")
@@ -528,7 +534,7 @@ async def test_floor_from_feet_and_keypoint_refinement(tmp_path: Path) -> None:
     from kifive_hub.calibration.geometry import make_T
 
     seed = 6
-    t0 = time.monotonic_ns()
+    t0 = now_ns()
     truth = Simulator(SimConfig(phones=3, seed=seed, t0_ns=t0))
     gt = truth.ground_truth()
     cfg = hub_config(tmp_path, mode="track")

@@ -11,7 +11,7 @@ const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&":
 const fmt = (v, d = 1, unit = "") => (v == null || Number.isNaN(v) ? "-" : Number(v).toFixed(d) + unit);
 const THERMAL = ["none", "light", "moderate", "severe", "critical", "emergency", "shutdown"];
 
-let ws = null, wsBackoff = 500, nextId = 1;
+let ws = null, wsBackoff = 500, nextId = 1, lastStatusAt = 0;
 const pending = new Map();
 let skeleton = null, lastStatus = null;
 const view = new View3D($("view3d"));
@@ -20,7 +20,7 @@ const view = new View3D($("view3d"));
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/ws`);
-  ws.onopen = () => { wsBackoff = 500; $("conn").classList.add("on"); };
+  ws.onopen = () => { wsBackoff = 500; lastStatusAt = Date.now(); $("conn").classList.add("on"); };
   ws.onclose = () => {
     $("conn").classList.remove("on");
     for (const [, p] of pending) p.reject(new Error("disconnected"));
@@ -30,11 +30,17 @@ function connect() {
   ws.onmessage = (ev) => {
     let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
     if (m.type === "hello") { skeleton = m; view.setSkeleton(m.bones, m.parents); }
-    else if (m.type === "status") onStatus(m);
+    else if (m.type === "status") { lastStatusAt = Date.now(); onStatus(m); }
     else if (m.type === "pose") onPose(m);
     else if (m.type === "result") { const p = pending.get(m.id); if (p) { pending.delete(m.id); p.resolve(m); } }
   };
 }
+
+// the hub pushes a status 4 times a second: a connection that stays silent is stale (e.g. a stalled
+// network the hub gave up on), so close it and reconnect instead of showing old values as live
+setInterval(() => {
+  if (ws && ws.readyState === 1 && Date.now() - lastStatusAt > 3000) ws.close();
+}, 1000);
 
 function send(cmd, args = {}) {
   return new Promise((resolve, reject) => {
@@ -67,7 +73,7 @@ function onStatus(s) {
   const h = s.hub;
   $("hubname").textContent = `${h.name} (${h.id}) - v${h.version} - up ${fmtDur(h.uptime_s)}`;
   document.querySelectorAll("#modes button").forEach((b) => b.classList.toggle("active", b.dataset.mode === h.mode));
-  renderRecording(s.recording);
+  renderRecording(s.recording, s.recording_error);
   renderEngine(s.engine);
   renderOutputs(s.outputs);
   renderPhones(s.phones);
@@ -82,11 +88,14 @@ function fmtDur(sec) {
   return hh ? `${hh}h${String(mm).padStart(2, "0")}m` : `${mm}:${String(ss).padStart(2, "0")}`;
 }
 
-function renderRecording(r) {
+function renderRecording(r, err) {
   const b = $("rec");
   b.classList.toggle("active", !!r);
   b.textContent = r ? "Stop recording" : "Record";
-  $("recinfo").textContent = r ? `${r.name}  ${fmtDur(r.duration_s)}  ${(r.bytes / 1e6).toFixed(1)} MB` : "";
+  const info = $("recinfo");
+  info.textContent = r ? `${r.name}  ${fmtDur(r.duration_s)}  ${(r.bytes / 1e6).toFixed(1)} MB`
+    : err ? `recording ${err.name} stopped: ${err.error}` : "";
+  info.classList.toggle("bad", !r && !!err);
 }
 
 function setIfIdle(el, value, prop = "value") {
@@ -98,7 +107,7 @@ function renderEngine(e) {
   const kv = [
     ["Fusion", `${fmt(e.tick_hz, 1)} Hz, ${e.calibrated ? (e.cameras.length + " cameras") : "not calibrated"}`],
     ["Step time", `${fmt(e.step_ms_p50, 2)} ms (p95 ${fmt(e.step_ms_p95, 2)})`],
-    ["Delay", `${fmt(e.delay_ms, 1)} ms (target ${fmt(e.delay_target_ms, 1)})`],
+    ["Delay", `${fmt(e.delay_ms, 1)} ms (target ${fmt(e.delay_target_ms, 1)}; p90 latency + 1 frame + 5 ms)`],
     ["Latency", `${fmt(e.latency_ms_p50, 1)} ms (p95 ${fmt(e.latency_ms_p95, 1)}) capture to output`],
     ["Proportions", e.proportions ? (e.proportions.frozen ? "frozen" : `${e.proportions.frames || 0} frames`) : "-"],
   ];
@@ -123,11 +132,50 @@ function renderOutputs(o) {
   setIfIdle($("ll-en"), !!ll.enabled, "checked");
   setIfIdle($("ll-host"), ll.host); setIfIdle($("ll-port"), String(ll.port));
   setIfIdle($("ll-subject"), ll.subject); setIfIdle($("ll-face"), ll.face_subject || "");
-  $("ll-stats").textContent = ll.stats ? `${ll.stats.packets} pkts${ll.stats.errors ? ", " + ll.stats.errors + " errors" : ""}` : "off";
+  $("ll-stats").textContent = outStats(ll.stats);
   setIfIdle($("vmc-en"), !!vm.enabled, "checked");
   setIfIdle($("vmc-host"), vm.host); setIfIdle($("vmc-port"), String(vm.port));
   setIfIdle($("vmc-ps"), !!vm.perfect_sync, "checked");
-  $("vmc-stats").textContent = vm.stats ? `${vm.stats.packets} pkts` : "off";
+  $("vmc-stats").textContent = outStats(vm.stats);
+}
+
+function outStats(st) {
+  if (!st) return "off";
+  const to = st.resolved ? ` -> ${st.resolved}` : st.resolve_error ? ` (${st.resolve_error})` : " (resolving)";
+  return `${st.packets} pkts${st.errors ? ", " + st.errors + " errors" : ""}${to}`;
+}
+
+// ------------------------------------------------------------------------------- keyed tables
+// Each row is created once per key and only the cells whose HTML changed are rewritten, so the
+// buttons stay the same elements across the 4 Hz status pushes: a click whose mousedown and
+// mouseup straddle a push still reaches its button (a rebuilt row would swallow it).
+function syncRows(tbody, rows) {
+  const keep = new Set(rows.map((r) => r.key));
+  for (const tr of Array.from(tbody.children)) if (!keep.has(tr.dataset.key)) tr.remove();
+  const have = new Map(Array.from(tbody.children).map((tr) => [tr.dataset.key, tr]));
+  rows.forEach((r, i) => {
+    let tr = have.get(r.key);
+    if (!tr) { tr = document.createElement("tr"); tr.dataset.key = r.key; }
+    if (tbody.children[i] !== tr) tbody.insertBefore(tr, tbody.children[i] || null);
+    if (tr.className !== r.cls) tr.className = r.cls;
+    while (tr.cells.length < r.cells.length) tr.insertCell();
+    while (tr.cells.length > r.cells.length) tr.deleteCell(-1);
+    r.cells.forEach(([html, cls], j) => {
+      const td = tr.cells[j];
+      if (td._html !== html) { td.innerHTML = html; td._html = html; }
+      if (td.className !== cls) td.className = cls;
+    });
+  });
+}
+
+// a table that shows one message row while it has no data rows
+function syncTable(tbody, rows, emptyHtml) {
+  if (rows.length) {
+    if (tbody._empty) { tbody.innerHTML = ""; tbody._empty = false; }
+    syncRows(tbody, rows);
+  } else if (!tbody._empty) {
+    tbody.innerHTML = emptyHtml; tbody._empty = true;
+  }
 }
 
 // ------------------------------------------------------------------------------- phones
@@ -140,43 +188,49 @@ function phoneRow(p) {
   const c = p.clock || {};
   const clock = c.ready
     ? `${fmt(c.offset_now_ms / 1000, 3)} s / ${fmt(c.rtt_ms, 1)} ms / ${fmt(c.drift_ppm, 1)} ppm <span class="muted">&plusmn;${fmt(c.uncertainty_ms, 2)}</span>`
-    : `<span class="warn">syncing (${c.samples || 0})</span>`;
+    : `<span class="warn">syncing (${fmt(c.samples || 0, 0)})</span>`;
   const th = p.thermal_status == null ? "-" : (THERMAL[p.thermal_status] || p.thermal_status);
   const thCls = p.thermal_status >= 3 ? "bad" : p.thermal_status >= 2 ? "warn" : "";
-  const bat = p.battery_pct == null ? "-" : `${p.battery_pct}%${p.charging ? " +" : ""} ${p.battery_temp_c == null ? "" : fmt(p.battery_temp_c, 0, "&deg;C")}`;
+  const bat = p.battery_pct == null ? "-" : `${fmt(p.battery_pct, 0, "%")}${p.charging ? " +" : ""} ${p.battery_temp_c == null ? "" : fmt(p.battery_temp_c, 0, "&deg;C")}`;
   const lat = p.latency_ms || {};
   const cal = { ok: pill("calibrated", "ok"), missing: pill("not calibrated", "warn"), size_mismatch: pill("needs calibration", "bad") }[p.calibration] || "";
   const model = p.model && p.model.id ? `${esc(p.model.id)} <span class="muted">${esc(p.model.backend || "")}</span>` : "-";
   const age = p.last_frame_age_ms == null ? "-" : p.last_frame_age_ms > 10000 ? ">10 s" : fmt(p.last_frame_age_ms, 0, " ms");
   const cam = p.camera || {};
   const id = esc(p.device_id);
-  return `<tr class="${p.online ? "" : "offline"}" data-id="${id}">
-    <td><b>${esc(p.name)}</b> <span class="muted mono small">${id.slice(-6)}</span><br>
-      <span class="muted small">${esc(p.device_model || "")} ${p.image_size ? p.image_size.join("x") : ""}${cam.upright_rotation_deg ? " &#8635;" + cam.upright_rotation_deg + "&deg;" : ""}${p.addr ? " - " + esc(p.addr) : ""}</span></td>
-    <td>${pill(p.online ? state : "offline", stateCls)}${want && want !== state && p.online ? ` <span class="muted small">&rarr; ${esc(want)}</span>` : ""}</td>
-    <td class="num">${fmt(p.fps, 1)}</td>
-    <td class="num">${fmt(p.infer_ms, 1)}</td>
-    <td class="num ${p.loss_pct > 2 ? "warn" : ""}">${fmt(p.loss_pct, 1, "%")}</td>
-    <td class="num">${fmt(lat.p50, 0)} / ${fmt(lat.p90, 0)} ms</td>
-    <td class="num">${clock}</td>
-    <td class="${thCls}">${esc(th)}</td>
-    <td>${bat}</td>
-    <td>${model}</td>
-    <td class="num">${age}</td>
-    <td>${cal}</td>
-    <td><div class="actions">
-      <button class="tiny" data-pa="identify" title="Flash the phone's screen / torch for 2 s">Identify</button>
-      <button class="tiny ${cam.focus_locked ? "on" : ""}" data-pa="${cam.focus_locked ? "unlock_focus" : "lock_focus"}" title="${cam.focus_locked ? "Focus is locked: click to unlock" : "Focus is free: click to lock"}">AF ${cam.focus_locked ? "locked" : "free"}</button>
-      <button class="tiny ${cam.exposure_locked ? "on" : ""}" data-pa="${cam.exposure_locked ? "unlock_exposure" : "lock_exposure"}" title="${cam.exposure_locked ? "Exposure is locked: click to unlock" : "Exposure is automatic: click to lock"}">AE ${cam.exposure_locked ? "locked" : "auto"}</button>
-      <button class="tiny" data-pa="snapshot" title="Upload one full-size JPEG (saved in the data dir)">Snap</button>
-      <button class="tiny" data-pa="set_name">Rename</button>
-    </div></td></tr>`;
+  const size = p.image_size ? p.image_size.map((v) => fmt(v, 0)).join("x") : "";
+  const rot = cam.upright_rotation_deg ? ` &#8635;${fmt(cam.upright_rotation_deg, 0, "&deg;")}` : "";
+  const warns = (p.warnings || []).map((w) => `<div class="pw ${esc(w.level)}">${esc(w.text)}</div>`).join("");
+  const focus = cam.focus_locked, expo = cam.exposure_locked;
+  return {
+    key: p.device_id, cls: p.online ? "" : "offline",
+    cells: [
+      [`<b>${esc(p.name)}</b> <span class="muted mono small">${id.slice(-6)}</span><br>
+        <span class="muted small">${esc(p.device_model || "")} ${size}${rot}${p.addr ? " - " + esc(p.addr) : ""}</span>${warns}`, ""],
+      [`${pill(p.online ? state : "offline", stateCls)}${want && want !== state && p.online ? ` <span class="muted small">&rarr; ${esc(want)}</span>` : ""}`, ""],
+      [fmt(p.fps, 1), "num"],
+      [fmt(p.infer_ms, 1), "num"],
+      [fmt(p.loss_pct, 1, "%"), `num ${p.loss_pct > 2 ? "warn" : ""}`],
+      [`${fmt(lat.p50, 0)} / ${fmt(lat.p90, 0)} ms`, "num"],
+      [clock, "num"],
+      [esc(th), thCls],
+      [bat, ""],
+      [model, ""],
+      [age, "num"],
+      [cal, ""],
+      [`<div class="actions">
+        <button class="tiny" data-pa="identify" title="Flash the phone's screen / torch for 2 s">Identify</button>
+        <button class="tiny ${focus ? "on" : ""}" data-pa="${focus ? "unlock_focus" : "lock_focus"}" title="${focus ? "Focus is locked: click to unlock" : "Focus is free: click to lock"}">AF ${focus ? "locked" : "free"}</button>
+        <button class="tiny ${expo ? "on" : ""}" data-pa="${expo ? "unlock_exposure" : "lock_exposure"}" title="${expo ? "Exposure is locked: click to unlock" : "Exposure is automatic: click to lock"}">AE ${expo ? "locked" : "auto"}</button>
+        <button class="tiny" data-pa="snapshot" title="Upload one full-size JPEG (saved in the data dir)">Snap</button>
+        <button class="tiny" data-pa="set_name">Rename</button>
+      </div>`, ""],
+    ],
+  };
 }
 
 function renderPhones(phones) {
-  const html = phones.map(phoneRow).join("");
-  const tb = $("phones");
-  if (tb._html !== html) { tb.innerHTML = html; tb._html = html; }
+  syncRows($("phones"), phones.map(phoneRow));
   $("phones-empty").classList.toggle("hidden", phones.length > 0);
   const online = phones.filter((p) => p.online).length;
   $("phones-summary").textContent = phones.length ? `${online} online / ${phones.length}` : "";
@@ -184,7 +238,7 @@ function renderPhones(phones) {
 
 $("phones").addEventListener("click", async (ev) => {
   const btn = ev.target.closest("button[data-pa]"); if (!btn) return;
-  const id = btn.closest("tr").dataset.id, action = btn.dataset.pa;
+  const id = btn.closest("tr").dataset.key, action = btn.dataset.pa;
   const args = { device_id: id, action };
   if (action === "set_name") {
     const cur = (lastStatus.phones.find((p) => p.device_id === id) || {}).name || "";
@@ -292,37 +346,58 @@ function renderCalibration(wz, inUse, phones) {
     el.classList.toggle("done", (s === "intrinsics" && intrDone) || (s === "extrinsics" && ext.ok) ||
       (s === "floor" && wz.floor && wz.floor.ok) || (s === "save" && wz.saved_path));
   });
-  $("ext-groups").textContent = `${ext.groups_available || 0} synchronised board views (${ext.static_groups || 0} still)` +
-    (ext.ok ? ` - solved: RMS ${fmt(ext.rms_px, 2)} px over ${ext.groups_used} views` : ext.error ? ` - ${ext.error}` : "") +
-    (ext.stale ? " - intrinsics changed: compute again" : "");
+  $("ext-groups").textContent = `${fmt(ext.groups_available || 0, 0)} synchronised board views (${fmt(ext.slot_groups || 0, 0)} slot, ${fmt(ext.static_groups || 0, 0)} still)` +
+    (ext.ok ? ` - solved: RMS ${fmt(ext.rms_px, 2)} px over ${fmt(ext.groups_used, 0)} views` : ext.error ? ` - ${ext.error}` : "") +
+    (ext.warning ? ` - ${ext.warning}` : "") +
+    (ext.stale ? " - intrinsics changed: compute the extrinsics again" : "");
+  renderConfirm(wz, ext);
   const cap = wz.capture;
   $("capture-info").textContent = cap ? `${cap.kind}: ${cap.finished ? "finished" : Math.round(100 * cap.progress) + " %"}, ${cap.samples} samples${cap.result ? (cap.result.ok ? " - ok" : " - " + cap.result.error) : ""}` : "";
   const fl = wz.floor;
   const names = Object.fromEntries((phones || []).map((p) => [p.device_id, p.name]));
-  $("calib-cams").innerHTML = ids.length ? ids.map((d) => {
+  const rows = ids.map((d) => {
     const c = cams[d], f = c.frames || {};
     const target = c.views_target || 25, v = c.views_selected || 0;
-    const prog = `<span class="progress ${v >= target ? "done" : ""}"><i style="width:${Math.min(100, 100 * v / target)}%"></i></span> ${v}/${target}`;
+    const prog = `<span class="progress ${v >= target ? "done" : ""}"><i style="width:${Math.min(100, 100 * v / target)}%"></i></span> ${fmt(v, 0)}/${fmt(target, 0)}`;
     const intr = c.intrinsics;
-    const hints = (c.hints || []).concat(c.intrinsics_error ? [c.intrinsics_error] : []).concat(c.messages || []);
-    return `<tr><td><b>${esc(names[d] || c.name)}</b> <span class="muted mono small">${esc(d.slice(-6))}</span></td>
-      <td class="num">${c.image_size ? c.image_size.join("x") : "-"}</td>
-      <td class="num">${c.received} / ${c.detected}${c.dropped ? ` <span class="warn">(${c.dropped} dropped)</span>` : ""}</td>
-      <td class="num">${f.intrinsics || 0} / ${f.extrinsics || 0} / ${f.floor || 0}</td>
-      <td>${prog}</td><td>${covGrid(c.coverage_grid)} <span class="muted small">${fmt(100 * (c.coverage || 0), 0)}%</span></td>
-      <td class="num">${intr ? fmt(intr.rms_px, 3, " px") : "-"}</td>
-      <td class="num">${intr ? fmt(intr.fx, 1) : "-"}</td>
-      <td class="num">${c.extrinsics_rms_px == null ? "-" : fmt(c.extrinsics_rms_px, 3, " px")}</td>
-      <td class="hint">${hints.map(esc).join("<br>")}</td>
-      <td><button class="tiny" data-act="intrinsics" data-dev="${esc(d)}">Compute</button></td></tr>`;
-  }).join("") : `<tr><td colspan="11" class="empty">Press "Start capture" in step 1: the phones switch to Calibrate mode and upload JPEGs.</td></tr>`;
-  // while the hub computes, the compute / save buttons are disabled (the hub would answer "busy")
-  document.querySelectorAll('#calib-card button[data-act]').forEach((b) => {
-    if (["intrinsics", "extrinsics", "floor", "save"].includes(b.dataset.act)) b.disabled = !!wz.busy;
+    const hints = (c.hints || []).concat(c.intrinsics_error ? [c.intrinsics_error] : [])
+      .concat(c.intrinsics_not_in_result ? ["new intrinsics are not in the result yet: compute the extrinsics again"] : [])
+      .concat(c.messages || []);
+    return {
+      key: d, cls: "",
+      cells: [
+        [`<b>${esc(names[d] || c.name)}</b> <span class="muted mono small">${esc(d.slice(-6))}</span>`, ""],
+        [c.image_size ? c.image_size.map((x) => fmt(x, 0)).join("x") : "-", "num"],
+        [`${fmt(c.received, 0)} / ${fmt(c.detected, 0)}${c.dropped ? ` <span class="warn">(${fmt(c.dropped, 0)} dropped)</span>` : ""}`, "num"],
+        [`${fmt(f.intrinsics || 0, 0)} / ${fmt(f.extrinsics || 0, 0)} / ${fmt(f.floor || 0, 0)}`, "num"],
+        [prog, ""],
+        [`${covGrid(c.coverage_grid)} <span class="muted small">${fmt(100 * (c.coverage || 0), 0)}%</span>`, ""],
+        [intr ? fmt(intr.rms_px, 3, " px") : "-", "num"],
+        [intr ? fmt(intr.fx, 1) : "-", `num ${c.intrinsics_not_in_result ? "warn" : ""}`],
+        [c.extrinsics_rms_px == null ? "-" : fmt(c.extrinsics_rms_px, 3, " px"), "num"],
+        [hints.map(esc).join("<br>"), "hint"],
+        [`<button class="tiny" data-act="intrinsics" data-dev="${esc(d)}">Compute</button>`, ""],
+      ],
+    };
   });
+  syncTable($("calib-cams"), rows,
+    `<tr><td colspan="11" class="empty">Press "Start capture" in step 1: the phones switch to Calibrate mode and upload JPEGs.</td></tr>`);
+  // while the hub computes, the compute / save buttons are disabled (the hub would answer "busy");
+  // "Save & use" also waits for extrinsics that include recomputed intrinsics
+  document.querySelectorAll('#calib-card button[data-act]').forEach((el) => {
+    if (["intrinsics", "extrinsics", "floor", "save"].includes(el.dataset.act)) {
+      el.disabled = !!wz.busy || (el.dataset.act === "save" && !!ext.stale);
+    }
+  });
+  $("calib-save").title = ext.stale ? "Recomputed intrinsics are not in the result yet: compute the extrinsics again (or reset step 1)" : "";
   let msg = [];
   if (wz.busy) msg.push(`computing ${wz.busy} ...`);
-  if (fl) msg.push(fl.ok ? `floor: ${fl.method}${fl.rms_px != null ? ", RMS " + fmt(fl.rms_px, 2) + " px" : ""}${fl.warning ? " - " + fl.warning : ""}` : `floor: ${fl.error}`);
+  if (fl) {
+    msg.push(fl.ok ? `floor: ${fl.method}${fl.rms_px != null ? ", RMS " + fmt(fl.rms_px, 2) + " px" : ""}` +
+      (fl.views_total != null ? `, ${fmt(fl.views_used, 0)} of ${fmt(fl.views_total, 0)} views` : "") +
+      (fl.placements > 1 ? `, board seen in ${fmt(fl.placements, 0)} places` : "") +
+      (fl.warning ? " - " + fl.warning : "") : `floor: ${fl.error}`);
+  }
   if (wz.refine) msg.push(wz.refine.ok ? `refined from keypoints` : `refine: ${wz.refine.error}`);
   if (wz.error) msg.push(`last error: ${wz.error}`);
   $("calib-msg").textContent = msg.join("\n");
@@ -331,6 +406,20 @@ function renderCalibration(wz, inUse, phones) {
       ? `in use: ${inUse.cameras.length} cameras, world ${inUse.world.method}, ${inUse.source === "file" ? "saved" : "NOT saved"}${inUse.saved_path ? "\n" + inUse.saved_path : ""}`
       : "no calibration in use" + (inUse.error ? ` (${inUse.error})` : "");
   }
+}
+
+// An extrinsics result the hub did not apply (it would drop phones of the calibration in use, or
+// replace its floor world by a provisional one): show what changes and let the operator apply it.
+function renderConfirm(wz, ext) {
+  const box = $("ext-confirm");
+  const last = wz.last;
+  const show = !!(ext.ok && ext.needs_confirm && last && last.action === "extrinsics" && last.needs_confirm);
+  box.classList.toggle("hidden", !show);
+  if (!show) return;
+  const list = (label, a) => (a && a.length ? `${label}: ${a.map((d) => d.slice(-6)).join(", ")}` : "");
+  box.querySelector(".text").textContent = [ext.warning || "the new extrinsics change the calibration in use",
+    list("dropped", ext.cameras_dropped), list("moved", ext.cameras_moved),
+    list("carried over", ext.cameras_carried_over), list("added", ext.cameras_added)].filter(Boolean).join("\n");
 }
 
 $("calib-card").addEventListener("click", async (ev) => {
@@ -345,7 +434,13 @@ $("calib-card").addEventListener("click", async (ev) => {
   try {
     await run("calibration", args, (r) => {
       if (action === "intrinsics") return "intrinsics: " + Object.entries(r.cameras || {}).map(([d, c]) => `${d.slice(-4)} ${c.error ? c.error : fmt(c.rms_px, 3) + " px"}`).join(", ");
-      if (action === "extrinsics") return `extrinsics: RMS ${fmt(r.rms_px, 3)} px over ${r.groups_used} views${r.floor ? (r.floor.ok ? ", floor set" : ", floor: " + r.floor.error) : ""}`;
+      if (action === "extrinsics") {
+        return `extrinsics: RMS ${fmt(r.rms_px, 3)} px over ${r.groups_used} views` +
+          (r.needs_confirm ? " - NOT applied: check the changes and press Apply" : "") +
+          (r.warning ? ` - ${r.warning}` : "") +
+          (r.floor ? (r.floor.ok ? ", floor set" : ", floor: " + r.floor.error) : "");
+      }
+      if (action === "floor") return `floor: ${r.method || "ok"}${r.warning ? " - " + r.warning : ""}`;
       if (action === "save") return `saved ${r.path}`;
       return `${action}: ok`;
     });

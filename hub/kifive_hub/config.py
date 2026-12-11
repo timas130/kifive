@@ -31,6 +31,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import math
 import os
 import secrets
 import socket
@@ -44,6 +45,7 @@ from typing import Any
 from .calibration.store import BoardConfig
 from .engine import EngineConfig
 from .layouts import LAYOUTS
+from .models import catalog_layout_id
 from .protocol import PORT_BEACON, PORT_HTTP, PORT_LIVELINK, PORT_UDP, PORT_VMC
 
 __all__ = [
@@ -52,6 +54,7 @@ __all__ = [
     "ENV_CONFIG",
     "ENV_DATA_DIR",
     "PHONE_MODES",
+    "PHONE_SETTING_RANGES",
     "CalibrationConfig",
     "ConfigError",
     "DashboardSettings",
@@ -64,6 +67,7 @@ __all__ = [
     "RecordingConfig",
     "VmcConfig",
     "WebConfig",
+    "check_phone_setting",
     "config_from_dict",
     "config_to_dict",
     "hub_identity",
@@ -78,10 +82,43 @@ ENV_DATA_DIR = "KIFIVE_DATA_DIR"
 ENV_CONFIG = "KIFIVE_CONFIG"
 CONFIG_FILE_NAME = "hub.toml"
 PHONE_MODES = ("idle", "preview", "track", "calibrate")
+PROPORTIONS_MODES = ("standard", "actor")
+#: Allowed values of the integer CONFIG settings ([phones], per-phone overrides, set_phone_config).
+PHONE_SETTING_RANGES: dict[str, tuple[int, int]] = {
+    "width": (64, 8192), "height": (64, 8192), "fps": (1, 240), "calib_interval_ms": (10, 60_000),
+    "preview_interval_ms": (0, 60_000), "preview_max_width": (64, 8192), "jpeg_quality": (10, 100)}
 
 
 class ConfigError(ValueError):
     """Invalid configuration value or file."""
+
+
+def check_phone_setting(key: str, value: Any, layout_id: int, where: str = "") -> Any:
+    """Validate one phone CONFIG setting (``[phones]`` key, per-phone override or dashboard
+    ``set_phone_config``) and return the value to store. ``model_id`` must be a catalogue model of
+    the hub's keypoint layout ``layout_id`` (models outside the catalogue cannot be checked here:
+    the dashboard flags their FRAMEs); ``name`` is a display name. Raises :class:`ConfigError`."""
+    where = where or key
+    if key in PHONE_SETTING_RANGES:
+        lo, hi = PHONE_SETTING_RANGES[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not float(value).is_integer():
+            raise ConfigError(f"{where} must be an integer, got {value!r}")
+        if not lo <= int(value) <= hi:
+            raise ConfigError(f"{where} must be in [{lo}, {hi}], got {value!r}")
+        return int(value)
+    if key == "model_id":
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(f"{where} must be a model id, got {value!r}")
+        lay = catalog_layout_id(value.strip())
+        if lay is not None and lay != layout_id:
+            raise ConfigError(f"{where} {value!r} outputs keypoint layout {lay} but the hub fuses layout {layout_id}: "
+                              f"set hub.layout_id = {lay} or choose a layout-{layout_id} model")
+        return value.strip()
+    if key == "name":
+        if not isinstance(value, str):
+            raise ConfigError(f"{where} must be a string, got {value!r}")
+        return value
+    raise ConfigError(f"unknown phone setting {where!r}")
 
 
 # ============================================================================================
@@ -257,15 +294,23 @@ class HubConfig:
                         ("network.beacon_interval_s", self.network.beacon_interval_s)):
             if v <= 0:
                 raise ConfigError(f"{name} must be > 0")
-        if self.engine.proportions_mode not in ("standard", "actor"):
+        if self.engine.proportions_mode not in PROPORTIONS_MODES:
             raise ConfigError("engine.proportions_mode must be 'standard' or 'actor'")
         if self.calibration.board.rows % 2 == 0:
             raise ConfigError("calibration.board.rows must be odd (SPEC 9)")
-        for did in self.phones.overrides:
+        layout = self.hub.layout_id
+        for k in (*PHONE_SETTING_RANGES, "model_id"):
+            check_phone_setting(k, getattr(self.phones, k), layout, f"phones.{k}")
+        for did, o in self.phones.overrides.items():
             try:
                 int(did, 16)
             except ValueError:
                 raise ConfigError(f"phones.overrides key {did!r} is not a hex device id") from None
+            for k, v in o.items():
+                if k in PHONE_SETTING_RANGES or k in ("model_id", "name"):
+                    check_phone_setting(k, v, layout, f"phones.overrides.{did}.{k}")
+                else:
+                    log.warning("config: unknown key phones.overrides.%s.%s (ignored)", did, k)
 
 
 @dataclass
@@ -301,17 +346,21 @@ class DashboardSettings:
             s.vmc = {}
         if not isinstance(s.phone_names, dict):
             s.phone_names = {}
-        try:
-            s.filter_strength = float(s.filter_strength)
-        except (TypeError, ValueError):
-            s.filter_strength = 1.0
+        else:
+            s.phone_names = {str(k): v for k, v in s.phone_names.items() if isinstance(v, str)}
+        # a hand-edited (or older, NaN-holding) file must not break the engine at every start
+        s.filter_strength = _finite_or(s.filter_strength, 1.0)
+        if s.delay_ms is not None:
+            s.delay_ms = _finite_or(s.delay_ms, None)
+        if s.proportions_mode not in PROPORTIONS_MODES:
+            s.proportions_mode = None
         return s
 
     def save(self, path: Path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(dataclasses.asdict(self), indent=2) + "\n", encoding="utf-8")
+        tmp.write_text(json.dumps(dataclasses.asdict(self), indent=2, allow_nan=False) + "\n", encoding="utf-8")
         os.replace(tmp, path)
 
     def apply_to(self, cfg: HubConfig) -> None:
@@ -323,6 +372,13 @@ class DashboardSettings:
                         setattr(target, k, _coerce(v, type(getattr(target, k)), f"dashboard.{k}"))
                     except ConfigError as e:
                         log.warning("ignoring dashboard setting: %s", e)
+
+
+def _finite_or(v: Any, default: Any) -> Any:
+    """``float(v)`` when it is a finite number, else ``default``."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+        return default
+    return float(v)
 
 
 # ============================================================================================

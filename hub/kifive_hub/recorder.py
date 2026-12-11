@@ -2,11 +2,17 @@
 
 A recording keeps everything needed to reproduce the fusion offline: every incoming KFV1 UDP
 datagram (FRAME, SYNC_PONG, HELLO, STATUS) with its hub receive time, the calibration in use (at
-the start and whenever it changes) and the dashboard actions that change engine state (capture
-proportions, neutral face, reset). Replaying feeds the datagrams in order through fresh per-phone
-clock models (SYNC_PONG echoes the ping send time, so the clock fit is reproduced exactly) into a
+the start and whenever it changes), the dashboard engine settings (filter strength, fixed delay,
+proportions mode: in the header and as ``settings`` events when they change) and the dashboard
+actions that change engine state (capture proportions, neutral face, reset). The header also holds
+each phone's clock-sync state at the start (the accepted pongs behind its clock model), so the
+replay maps the very first frames like the live hub did instead of waiting for new pongs.
+
+Replaying seeds per-phone clock models with those pongs, then feeds the datagrams in order through
+them (SYNC_PONG echoes the ping send time, so the clock fit is reproduced) into a
 :class:`~kifive_hub.engine.FusionEngine` stepped on a regular grid of the recorded timeline, at
-real speed (``speed=1``), faster/slower, or as fast as possible (``speed=0``).
+real speed (``speed=1``), faster/slower, or as fast as possible (``speed=0``). Recordings without
+the clock state (older files) seed the clock models with the first pongs of the file instead.
 
 File format (all little-endian)::
 
@@ -17,7 +23,7 @@ File format (all little-endian)::
         kind     u8       1 = UDP datagram, 2 = calibration JSON, 3 = event JSON
         flags    u8       0
         reserved u16      0
-        t_ns     i64      hub time (time.monotonic_ns) of the record
+        t_ns     i64      hub time (kifive_hub.clock.now_ns) of the record
         length   u32
         payload  length bytes
 
@@ -34,7 +40,7 @@ import os
 import struct
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -44,6 +50,7 @@ import numpy as np
 from . import __version__
 from . import protocol as P
 from .calibration.store import Calibration
+from .clock import now_ns
 from .clocksync import ClockModel
 
 __all__ = [
@@ -51,10 +58,12 @@ __all__ = [
     "KIND_EVENT",
     "KIND_UDP",
     "MAGIC",
+    "SETTINGS_EVENT",
     "Record",
     "RecordingReader",
     "RecordingWriter",
     "ReplayStats",
+    "apply_engine_settings",
     "default_recording_name",
     "list_recordings",
     "replay",
@@ -73,6 +82,24 @@ _KIND_NAMES = {KIND_UDP: "udp", KIND_CALIBRATION: "calibration", KIND_EVENT: "ev
 
 #: Engine actions that are recorded as events and re-applied on replay.
 ENGINE_EVENTS = ("capture_proportions", "neutral_face", "reset_engine")
+#: Event with the dashboard engine settings (``filter_strength``, ``delay_ms``, ``proportions_mode``).
+SETTINGS_EVENT = "settings"
+#: Pongs per phone used to seed the clock models of a recording without clock state.
+_SEED_PONGS = 10
+_SEED_SCAN_NS = 30_000_000_000
+
+
+def apply_engine_settings(engine: Any, settings: Mapping[str, Any]) -> None:
+    """Apply dashboard engine settings with the engine's runtime setters: ``filter_strength``
+    (One Euro strength), ``delay_ms`` (``None`` = adaptive), ``proportions_mode``. Missing keys are
+    left unchanged; raises ``ValueError`` for non-finite numbers or an unknown mode."""
+    if settings.get("filter_strength") is not None:
+        engine.set_filter_strength(float(settings["filter_strength"]))
+    if "delay_ms" in settings:
+        v = settings["delay_ms"]
+        engine.set_fixed_delay(None if v is None else float(v))
+    if settings.get("proportions_mode") is not None:
+        engine.set_proportions_mode(str(settings["proportions_mode"]))
 
 
 @dataclass(frozen=True)
@@ -99,7 +126,12 @@ class RecordingWriter:
 
     ``header`` is merged into the JSON header, which always contains ``format``, ``version``,
     ``created`` (UTC ISO time), ``kifive_hub``, ``t_start_ns`` and ``calibration`` (the document in
-    use, or ``null``).
+    use, or ``null``). The hub adds ``settings`` (dashboard engine settings) and ``clocks``
+    (``{device_id: [[t_hub_send, t_phone_recv, t_phone_send, t_hub_recv], ...]}``, the accepted
+    pongs behind each phone's clock model).
+
+    A write error (disk full, removed drive) closes the file: the method raises the ``OSError``,
+    :attr:`error` keeps its text and later calls do nothing. :meth:`close` never raises.
     """
 
     def __init__(self, path: str | Path, header: dict | None = None, calibration: Calibration | None = None,
@@ -108,7 +140,7 @@ class RecordingWriter:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.exists():
             raise FileExistsError(f"{self.path} already exists")
-        self.t_start_ns = int(time.monotonic_ns() if t_start_ns is None else t_start_ns)
+        self.t_start_ns = int(now_ns() if t_start_ns is None else t_start_ns)
         hdr = {"format": "kfrec", "version": 1,
                "created": _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                "kifive_hub": __version__, "t_start_ns": self.t_start_ns,
@@ -121,18 +153,32 @@ class RecordingWriter:
         self.datagrams = 0
         self.bytes = len(MAGIC) + 4 + len(raw)
         self.t_last_ns = self.t_start_ns
+        self.error: str | None = None
         self._lock = threading.Lock()
 
     @property
     def closed(self) -> bool:
         return self._f is None
 
+    def _fail(self, e: OSError) -> None:
+        """Close the file after a write error (lock held); the buffered rest is lost."""
+        self.error = str(e)
+        f, self._f = self._f, None
+        try:
+            f.close()
+        except OSError:
+            pass
+
     def _write(self, kind: int, t_ns: int, payload: bytes) -> None:
         with self._lock:
             if self._f is None:
                 return
-            self._f.write(_REC.pack(kind, 0, 0, int(t_ns), len(payload)))
-            self._f.write(payload)
+            try:
+                self._f.write(_REC.pack(kind, 0, 0, int(t_ns), len(payload)))
+                self._f.write(payload)
+            except OSError as e:
+                self._fail(e)
+                raise
             self.records += 1
             self.bytes += _REC.size + len(payload)
             self.t_last_ns = max(self.t_last_ns, int(t_ns))
@@ -154,22 +200,31 @@ class RecordingWriter:
     def flush(self) -> None:
         with self._lock:
             if self._f is not None:
-                self._f.flush()
+                try:
+                    self._f.flush()
+                except OSError as e:
+                    self._fail(e)
+                    raise
 
     def close(self) -> None:
         with self._lock:
-            if self._f is not None:
-                try:
-                    self._f.flush()
-                    os.fsync(self._f.fileno())
-                except OSError:
-                    pass
+            if self._f is None:
+                return
+            try:
+                self._f.flush()
+                os.fsync(self._f.fileno())
+            except OSError as e:
+                self.error = str(e)
+            try:
                 self._f.close()
-                self._f = None
+            except OSError as e:
+                self.error = self.error or str(e)
+            self._f = None
 
     def stats(self) -> dict:
         return {"path": str(self.path), "name": self.path.name, "records": self.records, "datagrams": self.datagrams,
-                "bytes": self.bytes, "duration_s": (self.t_last_ns - self.t_start_ns) / 1e9, "open": not self.closed}
+                "bytes": self.bytes, "duration_s": (self.t_last_ns - self.t_start_ns) / 1e9, "open": not self.closed,
+                "error": self.error}
 
     def __enter__(self) -> RecordingWriter:
         return self
@@ -280,6 +335,7 @@ class ReplayStats:
     frames: int = 0
     frames_no_clock: int = 0
     pongs: int = 0
+    clock_resets: int = 0
     poses: int = 0
     ticks: int = 0
     events: int = 0
@@ -292,7 +348,8 @@ class ReplayStats:
     def to_json(self) -> dict:
         s = np.asarray(self.step_ms) if self.step_ms else np.zeros(1)
         return {"records": self.records, "datagrams": self.datagrams, "frames": self.frames,
-                "frames_no_clock": self.frames_no_clock, "pongs": self.pongs, "poses": self.poses,
+                "frames_no_clock": self.frames_no_clock, "pongs": self.pongs, "clock_resets": self.clock_resets,
+                "poses": self.poses,
                 "ticks": self.ticks, "events": self.events, "calibrations": self.calibrations,
                 "duration_s": round(self.duration_s, 3), "wall_s": round(self.wall_s, 3),
                 "speedup": round(self.duration_s / self.wall_s, 2) if self.wall_s > 0 else None,
@@ -300,16 +357,37 @@ class ReplayStats:
                 "phones": self.phones}
 
 
+def _seed_pongs(reader: RecordingReader) -> dict[str, list[tuple[int, int, int, int]]]:
+    """The first pongs of each phone (within the first 30 s) of a recording without clock state."""
+    out: dict[str, list[tuple[int, int, int, int]]] = {}
+    t0 = None
+    for rec in reader:
+        t0 = rec.t_ns if t0 is None else t0
+        if rec.t_ns - t0 > _SEED_SCAN_NS:
+            break
+        if rec.kind != KIND_UDP:
+            continue
+        msg = P.decode(rec.payload)
+        if isinstance(msg, P.SyncPong):
+            lst = out.setdefault(msg.device_id, [])
+            if len(lst) < _SEED_PONGS:
+                lst.append((msg.t_hub_send_ns, msg.t_phone_recv_ns, msg.t_phone_send_ns, rec.t_ns))
+    return out
+
+
 def replay(source: str | Path | RecordingReader, engine: Any = None, *, speed: float = 1.0,
            output_fps: float | None = None, calibration: Calibration | None = None, use_recorded_calibration: bool = True,
-           on_pose: Callable[[Any], None] | None = None, stop: threading.Event | None = None,
-           engine_config: Any = None, layout_id: int | None = None) -> tuple[Any, ReplayStats]:
+           use_recorded_settings: bool = True, on_pose: Callable[[Any], None] | None = None,
+           stop: threading.Event | None = None, engine_config: Any = None,
+           layout_id: int | None = None) -> tuple[Any, ReplayStats]:
     """Replay a recording into a fusion engine.
 
     ``engine``: a :class:`~kifive_hub.engine.FusionEngine` (default: a new one built from
     ``engine_config`` or the recorded engine settings, and ``layout_id`` or the recorded layout).
     ``calibration``: overrides the recorded calibration (then calibration records are ignored);
     with ``use_recorded_calibration=False`` and no override, the engine keeps its own.
+    ``use_recorded_settings``: apply the dashboard engine settings of the recording (filter
+    strength, fixed delay, proportions mode; at the start and when they changed).
     ``speed``: 1 = real time, 2 = twice as fast, 0 = as fast as possible. ``on_pose`` gets every
     non-``None`` :class:`~kifive_hub.engine.PoseResult`. ``stop`` aborts early.
     Returns ``(engine, stats)``.
@@ -329,9 +407,22 @@ def replay(source: str | Path | RecordingReader, engine: Any = None, *, speed: f
         engine.set_calibration(calibration)
     elif use_recorded_calibration:
         engine.set_calibration(reader.calibration)
+    if use_recorded_settings and isinstance(hdr.get("settings"), dict):
+        apply_engine_settings(engine, hdr["settings"])
     fps = float(output_fps or getattr(engine.cfg, "output_fps", 60.0) or 60.0)
     period = int(round(1e9 / fps))
+    # clock models as they were when the recording started (older files: the first pongs of the
+    # file, which are then skipped when the replay reaches them)
     clocks: dict[str, ClockModel] = {}
+    skip: dict[str, int] = {}
+    seeds = hdr.get("clocks")
+    if not isinstance(seeds, dict):
+        seeds = _seed_pongs(reader)
+        skip = {did: len(p) for did, p in seeds.items()}
+    for did, pongs in seeds.items():
+        clk = clocks[str(did).lower()] = ClockModel()
+        for hs, pr, ps, hr in pongs:
+            clk.add_pong(hs, pr, ps, hr)
     stats = ReplayStats()
     wall0 = time.perf_counter()
     t_first: int | None = None
@@ -372,9 +463,16 @@ def replay(source: str | Path | RecordingReader, engine: Any = None, *, speed: f
             stats.datagrams += 1
             msg = P.decode(rec.payload)
             if isinstance(msg, P.SyncPong):
+                if skip.get(msg.device_id, 0) > 0:          # already in the seeded clock model
+                    skip[msg.device_id] -= 1
+                    continue
                 clk = clocks.setdefault(msg.device_id, ClockModel())
+                resets = clk.resets
                 if clk.add_pong(msg.t_hub_send_ns, msg.t_phone_recv_ns, msg.t_phone_send_ns, t_ns):
                     stats.pongs += 1
+                    if clk.resets != resets:                   # clock jump: as the live hub does
+                        stats.clock_resets += 1
+                        engine.reset_device(msg.device_id)
             elif isinstance(msg, P.FramePacket):
                 stats.frames += 1
                 stats.phones.setdefault(msg.device_id, "")
@@ -398,10 +496,17 @@ def replay(source: str | Path | RecordingReader, engine: Any = None, *, speed: f
         elif rec.kind == KIND_EVENT:
             stats.events += 1
             try:
-                ev = rec.json().get("event")
+                doc = rec.json()
+                ev = doc.get("event")
             except (ValueError, AttributeError):
                 continue
-            if ev == "capture_proportions":
+            if ev == SETTINGS_EVENT:
+                if use_recorded_settings:
+                    try:
+                        apply_engine_settings(engine, doc)
+                    except (TypeError, ValueError) as e:
+                        log.warning("bad settings event at %d: %s", t_ns, e)
+            elif ev == "capture_proportions":
                 engine.capture_proportions()
             elif ev == "neutral_face":
                 engine.reset_face_neutral()

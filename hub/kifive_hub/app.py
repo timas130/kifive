@@ -6,7 +6,9 @@
   scheduler, FRAME intake) and the discovery beacon;
 * the :class:`~kifive_hub.engine.FusionEngine`, stepped by the **fusion tick** at
   ``engine.output_fps`` on an absolute schedule (no drift; when the loop falls behind by more than
-  two periods the schedule is re-anchored instead of bursting);
+  two periods the schedule is re-anchored instead of bursting). On Windows the asyncio timers wake
+  only on the 15.6 ms system tick, so the tick is paced by a :class:`Metronome` thread there (and
+  the process asks for 1 ms timer resolution); elsewhere by asyncio;
 * the outputs (:class:`~kifive_hub.outputs.LiveLinkOutput`, optional
   :class:`~kifive_hub.outputs.VmcOutput`), sent from the tick;
 * the :class:`~kifive_hub.calibration.session.CalibrationSession` (JPEG uploads -> detection in a
@@ -15,11 +17,15 @@
   *save* writes ``calibration.json``;
 * the HTTP / WebSocket server (:mod:`kifive_hub.net.http`): status JSON at ``web.status_hz``, pose
   JSON at ``web.pose_hz``, commands from the dashboard (:meth:`HubApp.command`);
-* the recorder (:mod:`kifive_hub.recorder`) tapping every incoming datagram;
+* the recorder (:mod:`kifive_hub.recorder`) tapping every incoming datagram (a write error ends
+  the recording, never the phone intake);
 * collectors for "floor from feet" and the keypoint refinement of the calibration.
 
+Every hub timestamp comes from :func:`kifive_hub.clock.now_ns` (SPEC 2.2).
+
 :meth:`HubApp.run` starts everything and runs until SIGINT / SIGTERM (or ``stop_event``), then
-shuts down in reverse order.
+shuts down: running captures end, the recording is closed, then the HTTP side (in-flight requests
+get 2 s), the background tasks and the sockets.
 """
 
 from __future__ import annotations
@@ -29,7 +35,10 @@ import copy
 import json
 import logging
 import math
+import re
 import signal
+import sys
+import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -40,14 +49,17 @@ from typing import Any
 import numpy as np
 
 from . import __version__
+from . import clock
 from . import models as M
 from . import skeleton as S
 from .calibration.session import CalibrationSession
 from .calibration.store import Calibration
 from .config import (
     PHONE_MODES,
+    ConfigError,
     DashboardSettings,
     HubConfig,
+    check_phone_setting,
     config_to_dict,
     hub_identity,
 )
@@ -62,15 +74,18 @@ from .net.udp import (
     normalize_device_id,
 )
 from .outputs.livelink import LiveLinkOutput
+from .outputs.target import resolve_ipv4_async
 from .outputs.vmc import VmcOutput
 from .recorder import (
     ENGINE_EVENTS,
+    SETTINGS_EVENT,
     RecordingWriter,
+    apply_engine_settings,
     default_recording_name,
     list_recordings,
 )
 
-__all__ = ["PHONE_COMMANDS", "HubApp", "jsonable"]
+__all__ = ["PHONE_COMMANDS", "HubApp", "Metronome", "jsonable"]
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +93,14 @@ log = logging.getLogger(__name__)
 PHONE_COMMANDS = ("identify", "lock_focus", "unlock_focus", "lock_exposure", "unlock_exposure", "reload_model",
                   "set_name", "snapshot")
 UPLOAD_KINDS = ("calib", "preview", "snapshot")
+#: Per-phone CONFIG overrides the ``set_phone_config`` command accepts.
+PHONE_CONFIG_KEYS = ("model_id", "width", "height", "fps", "preview_interval_ms", "calib_interval_ms")
+#: A calibration JPEG whose capture time (mapped to hub time) lies further in the future or the
+#: past than this cannot be right (SPEC 2.2: unconverted UNKNOWN timestamp source, clock jump).
+UPLOAD_MAX_FUTURE_NS = 100_000_000
+UPLOAD_MAX_AGE_NS = 10_000_000_000
+#: Recording file names: no directory, drive or leading dot.
+_RECORDING_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}")
 
 
 def jsonable(v: Any) -> Any:
@@ -148,6 +171,82 @@ class _Collector:
                 "finished": self.done.is_set(), "result": self.result}
 
 
+class Metronome:
+    """Calls ``callback(deadline_ns)`` on an asyncio loop every ``period_ns``, paced by a thread.
+
+    asyncio cannot hold 60 Hz on Windows: the ProactorEventLoop waits in
+    GetQueuedCompletionStatus, which wakes only on the 15.6 ms system timer tick, so a 16.7 ms
+    period becomes pairs of ticks about 31 ms apart. This thread sleeps with ``time.sleep`` (a
+    high-resolution waitable timer on Windows since Python 3.11) until ``spin_ns`` before each
+    deadline (absolute, on the hub clock), yields until the deadline, then hands the tick to the
+    loop with ``call_soon_threadsafe``, which wakes the loop at once. A deadline is skipped while
+    the previous tick has not run yet; after a stall of more than two periods the schedule is
+    re-anchored instead of bursting."""
+
+    def __init__(self, period_ns: int, callback: Any, *, spin_ns: int = 1_000_000) -> None:
+        self.period_ns = int(period_ns)
+        self.callback = callback
+        self.spin_ns = int(spin_ns)
+        self.skipped = 0
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._pending = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._thread = threading.Thread(target=self._run, name="kf-metronome", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+    def _run(self) -> None:
+        next_t = clock.now_ns()
+        while not self._stop.is_set():
+            next_t += self.period_ns
+            now = clock.now_ns()
+            if now - next_t > 2 * self.period_ns:      # stalled (suspended VM, debugger): re-anchor
+                next_t = now
+            if next_t - self.spin_ns > now:
+                time.sleep((next_t - self.spin_ns - now) / 1e9)
+            while clock.now_ns() < next_t:
+                time.sleep(0)                          # yields the GIL to the event loop
+            if self._pending:
+                self.skipped += 1
+                continue
+            self._pending = True
+            try:
+                self._loop.call_soon_threadsafe(self._fire, next_t)
+            except RuntimeError:                       # the loop is closed
+                return
+
+    def _fire(self, deadline_ns: int) -> None:
+        self._pending = False
+        if not self._stop.is_set():
+            self.callback(deadline_ns)
+
+
+def set_timer_resolution(fine: bool) -> bool:
+    """Windows: ``timeBeginPeriod(1)`` / ``timeEndPeriod(1)``. With 1 ms resolution the asyncio
+    waits of this process (ping, liveness, dashboard loops) are no longer rounded up to the
+    15.6 ms system tick (per process since Windows 10 2004). Returns ``True`` when applied; a
+    no-op elsewhere."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    try:
+        winmm = ctypes.WinDLL("winmm")
+        return (winmm.timeBeginPeriod if fine else winmm.timeEndPeriod)(1) == 0     # TIMERR_NOERROR
+    except (OSError, AttributeError) as e:
+        log.warning("cannot change the timer resolution: %s", e)
+        return False
+
+
 class HubApp:
     """See module docstring."""
 
@@ -161,7 +260,7 @@ class HubApp:
         self.settings = DashboardSettings.load(cfg.dashboard_settings_path) if persist_settings else DashboardSettings()
         self.settings.apply_to(cfg)
         self.layout = get_layout(cfg.hub.layout_id)
-        self.started_ns = time.monotonic_ns()
+        self.started_ns = clock.now_ns()
         self.mode = cfg.phones.mode
         self.phone_modes: dict[str, str] = {}
         self.phone_overrides: dict[str, dict] = copy.deepcopy(cfg.phones.overrides)
@@ -175,11 +274,12 @@ class HubApp:
         self.calibration_saved_path: str | None = (str(cfg.calibration_path)
                                                    if calibration is not None and cfg.calibration_path.is_file() else None)
 
+        # recording (before the engine settings, which are recorded when they change)
+        self.recorder: RecordingWriter | None = None
+        self.recording_error: dict | None = None
+
         # engine
         self.engine = FusionEngine(cfg.engine, calibration, layout_id=cfg.hub.layout_id)
-        self._base_min_cutoff = self.engine.filter.min_cutoff.copy()
-        self._base_beta = self.engine.filter.beta.copy()
-        self._base_delay = (self.engine.buffers.delay.min_ns, self.engine.buffers.delay.max_ns)
         self._apply_engine_settings()
         km = S.keypoint_model(self.layout)
         self._kp_bone = np.asarray(km.bone)
@@ -188,6 +288,7 @@ class HubApp:
         self._cpu = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kf-cpu")
         self._calib_lock = asyncio.Lock()
         self.calib_busy: str | None = None
+        self.calib_last: dict | None = None            # last wizard compute result (for reconnecting dashboards)
         self.calib = self._new_session(calibration)
 
         # network
@@ -204,8 +305,7 @@ class HubApp:
         self.vmc: VmcOutput | None = None
         self._make_outputs()
 
-        # recording, previews, collectors
-        self.recorder: RecordingWriter | None = None
+        # previews, collectors
         self.previews: dict[str, Preview] = {}
         self._preview_seq = 0
         self.collector: _Collector | None = None
@@ -222,8 +322,13 @@ class HubApp:
         self.tick_late_ms: deque[float] = deque(maxlen=600)
         self.output_errors = 0
         self._tasks: list[asyncio.Task] = []
+        self._bg_tasks: set[asyncio.Task] = set()      # dashboard commands, not tied to one WebSocket
         self._stopping = False
         self.stop_event: asyncio.Event | None = None
+        # fusion tick pacing: "thread" (Metronome) or "asyncio" (see module docstring)
+        self.tick_pacer = "thread" if sys.platform == "win32" else "asyncio"
+        self._metronome: Metronome | None = None
+        self._timer_resolution = False
 
     # ================================================================== setup helpers
     def _load_calibration_file(self) -> Calibration | None:
@@ -251,36 +356,37 @@ class HubApp:
                                   board_thickness_m=c.board_thickness_m,
                                   provisional_camera_height_m=c.camera0_height_m)
 
-    def _make_outputs(self) -> None:
-        ll = self.cfg.outputs.livelink
-        if self.livelink is not None:
-            self.livelink.close()
-            self.livelink = None
-        if ll.enabled:
-            self.livelink = LiveLinkOutput(ll.host, ll.port, ll.subject, ll.face_subject or None)
-        vm = self.cfg.outputs.vmc
-        if self.vmc is not None:
-            self.vmc.close()
-            self.vmc = None
-        if vm.enabled:
-            self.vmc = VmcOutput(vm.host, vm.port, vrm0=vm.vrm0, perfect_sync=vm.perfect_sync,
-                                 send_upper_chest=vm.send_upper_chest)
+    def _make_outputs(self, which: str | None = None, ip: str | None = None) -> None:
+        """(Re)build the outputs from the configuration (``which``: only ``"livelink"`` or
+        ``"vmc"``). ``ip``: the target host of ``which``, already resolved; otherwise a host name is
+        resolved in the background and the output drops packets until it is."""
+        if which in (None, "livelink"):
+            ll = self.cfg.outputs.livelink
+            if self.livelink is not None:
+                self.livelink.close()
+                self.livelink = None
+            if ll.enabled:
+                self.livelink = LiveLinkOutput(ll.host, ll.port, ll.subject, ll.face_subject or None,
+                                               sockaddr=None if ip is None else (ip, ll.port))
+        if which in (None, "vmc"):
+            vm = self.cfg.outputs.vmc
+            if self.vmc is not None:
+                self.vmc.close()
+                self.vmc = None
+            if vm.enabled:
+                self.vmc = VmcOutput(vm.host, vm.port, vrm0=vm.vrm0, perfect_sync=vm.perfect_sync,
+                                     send_upper_chest=vm.send_upper_chest,
+                                     sockaddr=None if ip is None else (ip, vm.port))
+
+    def engine_settings(self) -> dict:
+        """The dashboard engine settings in effect (recorded with every take)."""
+        s = self.settings
+        return {"filter_strength": s.filter_strength, "delay_ms": s.delay_ms,
+                "proportions_mode": s.proportions_mode or self.cfg.engine.proportions_mode}
 
     def _apply_engine_settings(self) -> None:
-        s = self.settings
-        st = float(np.clip(s.filter_strength, 0.1, 10.0))
-        self.engine.filter.min_cutoff[:] = self._base_min_cutoff / st
-        self.engine.filter.beta[:] = self._base_beta / st
-        d = self.engine.buffers.delay
-        if s.delay_ms is None:
-            d.min_ns, d.max_ns = self._base_delay
-        else:
-            v = float(np.clip(s.delay_ms, 0.0, 1000.0)) * 1e6
-            d.min_ns = d.max_ns = v
-        mode = s.proportions_mode or self.cfg.engine.proportions_mode
-        if mode in ("standard", "actor"):
-            self.engine.cfg.proportions_mode = mode
-            self.engine.solver.cfg.proportions_mode = mode
+        apply_engine_settings(self.engine, self.engine_settings())
+        self._record(lambda rec, t: rec.event(SETTINGS_EVENT, t, **self.engine_settings()))
 
     def _save_settings(self) -> None:
         if not self.persist_settings:
@@ -290,12 +396,21 @@ class HubApp:
         except OSError as e:
             log.warning("could not save dashboard settings: %s", e)
 
+    def spawn(self, coro: Any, name: str | None = None) -> asyncio.Task:
+        """Run ``coro`` as a hub task: kept until done, cancelled only by :meth:`stop` (dashboard
+        commands keep running when their WebSocket closes)."""
+        t = asyncio.create_task(coro, name=name)
+        self._bg_tasks.add(t)
+        t.add_done_callback(self._bg_tasks.discard)
+        return t
+
     # ================================================================== lifecycle
     async def start(self) -> None:
         """Bind the sockets and start the background tasks."""
         from .net.http import start_http
 
         self.stop_event = asyncio.Event()
+        self._timer_resolution = set_timer_resolution(True)
         await self.udp.start()
         self._runner, self.http_port = await start_http(self, self.cfg.network.bind, self.cfg.network.http_port)
         n = self.cfg.network
@@ -304,8 +419,13 @@ class HubApp:
                                        lambda: beacon_payload(self.hub_id, self.hub_name, self.udp.port or 0, self.http_port),
                                        n.beacon_targets)
             self._tasks.append(asyncio.create_task(self.beacon.run(), name="kf-beacon"))
+        period = int(round(1e9 / float(self.cfg.engine.output_fps)))
+        if self.tick_pacer == "thread":
+            self._metronome = Metronome(period, self._tick_at)
+            self._metronome.start(asyncio.get_running_loop())
+        else:
+            self._tasks.append(asyncio.create_task(self._tick_loop(period), name="kf-tick"))
         self._tasks += [
-            asyncio.create_task(self._tick_loop(), name="kf-tick"),
             asyncio.create_task(self._status_loop(), name="kf-ws-status"),
             asyncio.create_task(self._pose_loop(), name="kf-ws-pose"),
             asyncio.create_task(self._housekeeping_loop(), name="kf-housekeeping"),
@@ -316,18 +436,18 @@ class HubApp:
                  "loaded" if self.calibration is not None else "none")
 
     async def stop(self) -> None:
-        """Graceful shutdown (idempotent)."""
+        """Graceful shutdown (idempotent): a running capture ends (HTTP requests waiting for it
+        return), the recording is closed first (a second Ctrl+C cannot lose it), then dashboards
+        and HTTP (in-flight requests such as model downloads get 2 s), tasks and sockets."""
         if self._stopping:
             return
         self._stopping = True
-        for t in self._tasks:
-            t.cancel()
-        for t in self._tasks:
-            try:
-                await t
-            except (asyncio.CancelledError, Exception):
-                pass
-        self._tasks = []
+        c = self.collector
+        if c is not None and not c.done.is_set():
+            c.result = {"ok": False, "error": "the hub is stopping"}
+            c.done.set()
+        if self.recorder is not None:
+            self.stop_recording()
         for ws in list(self.ws_clients):
             try:
                 await ws.close()
@@ -337,15 +457,29 @@ class HubApp:
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
+        if self._metronome is not None:
+            self._metronome.stop()
+            self._metronome = None
+        tasks = [*self._tasks, *self._bg_tasks]
+        for t in tasks:
+            t.cancel()
+        for t in tasks:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._tasks = []
         await self.udp.stop()
         if self.beacon is not None:
             self.beacon.close()
-        self.stop_recording()
         for out in (self.livelink, self.vmc):
             if out is not None:
                 out.close()
         self.calib.close()
         self._cpu.shutdown(wait=False, cancel_futures=True)
+        if self._timer_resolution:
+            set_timer_resolution(False)
+            self._timer_resolution = False
         log.info("hub stopped")
 
     async def run(self, stop_event: asyncio.Event | None = None) -> None:
@@ -373,19 +507,27 @@ class HubApp:
         """CONFIG body for one phone (SPEC 4.4)."""
         p = self.cfg.phones
         o = self.phone_overrides.get(ph.device_id, {})
+
+        def value(key: str) -> Any:              # overrides are validated when set; never fail here
+            if key in o:
+                try:
+                    return check_phone_setting(key, o[key], self.layout.id)
+                except ConfigError as e:
+                    log.warning("phone %s: ignoring override: %s", ph.device_id, e)
+            return getattr(p, key)
+
         host = self.cfg.network.advertise_host or (local_ip_toward(ph.addr[0]) if ph.addr else "127.0.0.1")
         return {
             "hub_id": self.hub_id,
             "hub_name": self.hub_name,
             "http_base": f"http://{host}:{self.http_port}",
             "mode": self.phone_modes.get(ph.device_id, self.mode),
-            "camera": {"width": int(o.get("width", p.width)), "height": int(o.get("height", p.height)),
-                       "fps": int(o.get("fps", p.fps))},
-            "model_id": str(o.get("model_id", p.model_id)),
-            "calib_interval_ms": int(o.get("calib_interval_ms", p.calib_interval_ms)),
-            "preview_interval_ms": int(o.get("preview_interval_ms", p.preview_interval_ms)),
-            "preview_max_width": int(o.get("preview_max_width", p.preview_max_width)),
-            "jpeg_quality": int(o.get("jpeg_quality", p.jpeg_quality)),
+            "camera": {"width": value("width"), "height": value("height"), "fps": value("fps")},
+            "model_id": value("model_id"),
+            "calib_interval_ms": value("calib_interval_ms"),
+            "preview_interval_ms": value("preview_interval_ms"),
+            "preview_max_width": value("preview_max_width"),
+            "jpeg_quality": value("jpeg_quality"),
         }
 
     def _on_phone_event(self, kind: str, ph: Phone) -> None:
@@ -393,6 +535,9 @@ class HubApp:
             name = self.settings.phone_names.get(ph.device_id) or self.phone_overrides.get(ph.device_id, {}).get("name")
             if name:
                 ph.name_override = str(name)
+        elif kind == "clock_reset":
+            # frames mapped with the old clock model must not mix with the new ones (SPEC 7.1)
+            self.engine.reset_device(ph.device_id)
 
     def _on_frame(self, ph: Phone, pkt: Any, t_cap: int, t_recv: int) -> None:
         self.engine.on_frame(pkt, t_cap, t_recv)
@@ -400,7 +545,30 @@ class HubApp:
     def _on_datagram(self, data: bytes, t_ns: int) -> None:
         rec = self.recorder
         if rec is not None:
-            rec.udp(data, t_ns)
+            try:
+                rec.udp(data, t_ns)
+            except OSError as e:
+                self._recording_failed(rec, e)
+
+    # ================================================================== recording helpers
+    def _record(self, write: Any) -> None:
+        """``write(recorder, now_ns)`` when recording; a write error ends the recording, never the caller."""
+        rec = self.recorder
+        if rec is None:
+            return
+        try:
+            write(rec, clock.now_ns())
+        except OSError as e:
+            self._recording_failed(rec, e)
+
+    def _recording_failed(self, rec: RecordingWriter, e: OSError) -> None:
+        """A recording write failed (disk full, removed drive): stop recording, keep everything else."""
+        if self.recorder is rec:
+            self.recorder = None
+        rec.close()
+        self.recording_error = {"name": rec.path.name, "path": str(rec.path), "error": str(e),
+                                "datagrams": rec.datagrams}
+        log.error("recording %s stopped after %d datagrams: %s", rec.path, rec.datagrams, e)
 
     # ================================================================== uploads
     def handle_upload(self, device_id: str, headers: Any, body: bytes) -> tuple[int, str]:
@@ -418,23 +586,34 @@ class HubApp:
             exp = int(headers.get("X-KF-Exposure") or 0)
             skew = int(headers.get("X-KF-Skew") or 0)
             int(headers.get("X-KF-Seq") or 0)
+            slot_h = (headers.get("X-KF-Slot") or "").strip()
+            slot = int(slot_h) if slot_h else None          # hub-time slot of a calib upload (SPEC 9)
+            if slot is not None and not -(1 << 63) <= slot < (1 << 63):
+                raise ValueError(slot_h)
         except ValueError:
             return 400, "bad X-KF-* header"
-        now = time.monotonic_ns()
+        now = clock.now_ns()
         ph = self.udp.phones.get(did)
         eff = ts + exp // 2 + skew // 2
         t_hub: int | None = None
         if ph is not None and ph.clock.ready and ts:
             t_hub = ph.clock.phone_to_hub(eff)
         if kind in ("calib", "snapshot"):
-            if kind == "calib" and t_hub is None:
+            if kind == "calib":
                 # calibration frames need a capture time on the hub clock for synchronisation
-                return 409, "phone clock not synchronised yet (send HELLO and answer SYNC_PING first)"
+                if t_hub is None:
+                    return 409, "phone clock not synchronised yet (send HELLO and answer SYNC_PING first)"
+                if t_hub - now > UPLOAD_MAX_FUTURE_NS or now - t_hub > UPLOAD_MAX_AGE_NS \
+                        or self.engine.device_stats().get(did, {}).get("bad_time_recent"):
+                    return 409, ("capture timestamps do not match the hub clock (camera timestamp source UNKNOWN "
+                                 "not converted, or a clock jump)")
             self.calib.add_frame(did, t_hub if t_hub is not None else now, body,
                                  image_size=None if ph is None else ph.camera_size(),
                                  intrinsics_hint=None if ph is None else ph.intrinsics_hint(),
                                  name=None if ph is None else ph.name,
-                                 distortion_hint=None if ph is None else ph.distortion_hint())
+                                 distortion_hint=None if ph is None else ph.distortion_hint(),
+                                 slot=slot if kind == "calib" else None,
+                                 upright_deg=None if ph is None else ph.upright_deg())
         if kind == "snapshot":
             self._save_snapshot(did, body)
         self._preview_seq += 1
@@ -460,7 +639,7 @@ class HubApp:
 
     def _save_snapshot(self, did: str, jpeg: bytes) -> None:
         d = self.cfg.snapshots_dir / did
-        name = time.strftime("%Y%m%d-%H%M%S") + f"-{time.monotonic_ns() % 1_000_000_000:09d}.jpg"
+        name = time.strftime("%Y%m%d-%H%M%S") + f"-{clock.now_ns() % 1_000_000_000:09d}.jpg"
 
         def write() -> None:
             d.mkdir(parents=True, exist_ok=True)
@@ -472,22 +651,25 @@ class HubApp:
             write()
 
     # ================================================================== fusion tick
-    async def _tick_loop(self) -> None:
-        period = int(round(1e9 / float(self.cfg.engine.output_fps)))
-        next_t = time.monotonic_ns()
+    async def _tick_loop(self, period: int) -> None:
+        """asyncio pacing of the fusion tick (every platform but Windows, see :class:`Metronome`)."""
+        next_t = clock.now_ns()
         while True:
             next_t += period
-            delay = next_t - time.monotonic_ns()
+            delay = next_t - clock.now_ns()
             if delay > 0:
                 await asyncio.sleep(delay / 1e9)
             elif delay < -2 * period:                       # fell behind (GC pause, suspended VM): re-anchor
-                next_t = time.monotonic_ns()
-            now = time.monotonic_ns()
-            self.tick_late_ms.append((now - next_t) / 1e6)
-            try:
-                self.tick(now)
-            except Exception:
-                log.exception("fusion tick failed")
+                next_t = clock.now_ns()
+            self._tick_at(next_t)
+
+    def _tick_at(self, deadline_ns: int) -> None:
+        now = clock.now_ns()
+        self.tick_late_ms.append((now - deadline_ns) / 1e6)
+        try:
+            self.tick(now)
+        except Exception:
+            log.exception("fusion tick failed")
 
     def tick(self, now_ns: int) -> PoseResult | None:
         """One fusion step at hub time ``now_ns``: engine -> outputs -> collectors."""
@@ -508,7 +690,7 @@ class HubApp:
             except Exception:
                 self.output_errors += 1
                 log.exception("output failed")
-        self.latency_ms.append((time.monotonic_ns() - res.timestamp_ns) / 1e6)
+        self.latency_ms.append((clock.now_ns() - res.timestamp_ns) / 1e6)
         if self.collector is not None and not self.collector.done.is_set():
             self._collect(res, now_ns)
         return res
@@ -534,7 +716,7 @@ class HubApp:
                 K = self.layout.num_kpts
                 frame = np.full((len(c.device_ids), K, 3), np.nan)
                 for ci, did in enumerate(c.device_ids):
-                    kp, _info = self.engine.buffers.sample(did, res.timestamp_ns)
+                    kp, _info = self.engine.sample_keypoints(did, res.timestamp_ns)
                     if kp is not None:
                         frame[ci] = kp
                 c.items.append(frame)
@@ -546,7 +728,7 @@ class HubApp:
             return {"ok": False, "error": f"already recording ({self.collector.kind})"}
         if self.engine.calibration is None:
             return {"ok": False, "error": "no calibration in use"}
-        c = _Collector(kind, duration_s, time.monotonic_ns())
+        c = _Collector(kind, duration_s, clock.now_ns())
         if kind == "refine":
             c.device_ids = list(self.engine.calibration.device_ids)
         self.collector = c
@@ -555,7 +737,7 @@ class HubApp:
         except TimeoutError:
             c.result = {"ok": False, "error": "timed out"}
         if c.result is not None:                     # aborted
-            self.last_collector = c.status(time.monotonic_ns())
+            self.last_collector = c.status(clock.now_ns())
             self.collector = None
             return c.result
         loop = asyncio.get_running_loop()
@@ -565,7 +747,10 @@ class HubApp:
                     res = {"ok": False, "error": f"only {len(c.items)} foot points: walk around the volume in track mode"}
                 else:
                     pts = np.asarray(c.items)
-                    res = await loop.run_in_executor(self._cpu, lambda: self.calib.set_floor_from_points(pts, 0.02))
+                    # "up" for the fit without a floor world: the phones' upright rotations
+                    upright = {did: ph.upright_deg() for did, ph in self.udp.phones.items()}
+                    res = await loop.run_in_executor(
+                        self._cpu, lambda: self.calib.set_floor_from_points(pts, 0.02, upright_deg=upright))
             else:
                 if len(c.items) < 10:
                     res = {"ok": False, "error": "not enough tracked frames: track the actor for the whole recording"}
@@ -580,7 +765,7 @@ class HubApp:
         if res.get("ok"):
             self._apply_calibration(self.calib.result(), "wizard")
         c.result = jsonable(res)
-        self.last_collector = c.status(time.monotonic_ns())
+        self.last_collector = c.status(clock.now_ns())
         self.collector = None
         return c.result
 
@@ -589,8 +774,7 @@ class HubApp:
         self.engine.set_calibration(calib)
         self.calibration = calib
         self.calibration_source = source if calib is not None else None
-        if self.recorder is not None:
-            self.recorder.calibration(calib, time.monotonic_ns())
+        self._record(lambda rec, t: rec.calibration(calib, t))
         log.info("calibration in use: %s (%s)", "none" if calib is None else f"{len(calib.cameras)} cameras", source)
 
     async def calibration_action(self, action: str, args: dict | None = None) -> dict:
@@ -638,6 +822,7 @@ class HubApp:
             if calib is None:
                 return {"ok": False, "error": "no calibration computed"}
             self._apply_calibration(calib, "wizard")
+            self.calib_last = {"action": "apply", "ok": True}
             return {"ok": True}
         if action == "revert":
             calib = self._load_calibration_file()
@@ -665,7 +850,9 @@ class HubApp:
                     ri = bool(args.get("refine_intrinsics", False))
                     res = await loop.run_in_executor(
                         self._cpu, lambda: self.calib.compute_extrinsics(ref_device=ref, refine_intrinsics=ri))
-                    if res.get("ok"):
+                    # needs_confirm: the solve would drop phones of the calibration in use or replace
+                    # its floor world by a provisional one; the dashboard asks first ("apply")
+                    if res.get("ok") and not res.get("needs_confirm"):
                         self._apply_calibration(self.calib.result(), "wizard")
                 elif action in ("floor", "floor_board"):
                     res = await loop.run_in_executor(self._cpu, self.calib.set_floor_from_board)
@@ -675,17 +862,23 @@ class HubApp:
                     calib = self.calib.result()
                     if calib is None:
                         return {"ok": False, "error": "nothing to save: compute the extrinsics first"}
-                    path = await loop.run_in_executor(self._cpu, lambda: self.calib.save(self.cfg.calibration_path))
-                    saved = Calibration.load(path)
-                    self.calibration_saved_path = str(path)
-                    self._apply_calibration(saved, "file")
-                    res = {"ok": True, "path": str(path), "cameras": saved.device_ids, "world": saved.world}
+                    try:
+                        path = await loop.run_in_executor(self._cpu, lambda: self.calib.save(self.cfg.calibration_path))
+                    except RuntimeError as e:            # refused: recomputed intrinsics are not in the result yet
+                        res = {"ok": False, "error": str(e)}
+                    else:
+                        saved = Calibration.load(path)
+                        self.calibration_saved_path = str(path)
+                        self._apply_calibration(saved, "file")
+                        res = {"ok": True, "path": str(path), "cameras": saved.device_ids, "world": saved.world}
             except Exception as e:
                 log.exception("calibration %s failed", action)
                 res = {"ok": False, "error": str(e)}
             finally:
                 self.calib_busy = None
-        return jsonable(res)
+        res = jsonable(res)
+        self.calib_last = {"action": action, **res}
+        return res
 
     def calibration_summary(self) -> dict:
         """Calibration in use (cameras for the 3D view frusta)."""
@@ -708,19 +901,26 @@ class HubApp:
     def start_recording(self, name: str | None = None) -> dict:
         if self.recorder is not None:
             return {"ok": False, "error": "already recording", "recording": self.recorder.stats()}
-        fname = name or default_recording_name()
+        fname = str(name) if name else default_recording_name()
         if not fname.endswith(".kfrec"):
             fname += ".kfrec"
-        if "/" in fname or "\\" in fname or fname.startswith("."):
+        if not _RECORDING_NAME.fullmatch(fname[:-len(".kfrec")]):
+            return {"ok": False, "error": "invalid file name: use letters, digits, '.', '_' and '-' (no leading '.')"}
+        rdir = self.cfg.recordings_dir
+        path = rdir / fname
+        if path.resolve().parent != rdir.resolve():
             return {"ok": False, "error": "invalid file name"}
-        path = self.cfg.recordings_dir / fname
         header = {"hub_id": self.hub_id, "hub_name": self.hub_name, "layout_id": self.layout.id,
                   "engine": self.cfg.engine.to_dict(), "output_fps": self.cfg.engine.output_fps,
-                  "phones": {d: p.name for d, p in self.udp.phones.items()}}
+                  "phones": {d: p.name for d, p in self.udp.phones.items()},
+                  # replay starts from the live state: dashboard settings and every phone's clock sync
+                  "settings": self.engine_settings(),
+                  "clocks": {d: [list(x) for x in p.pong_log] for d, p in self.udp.phones.items() if p.pong_log}}
         try:
             self.recorder = RecordingWriter(path, header, self.engine.calibration)
-        except (OSError, FileExistsError) as e:
+        except OSError as e:
             return {"ok": False, "error": str(e)}
+        self.recording_error = None
         log.info("recording to %s", path)
         return {"ok": True, "recording": self.recorder.stats()}
 
@@ -732,6 +932,10 @@ class HubApp:
         rec.close()
         log.info("recording stopped: %s (%d datagrams, %.1f s)", rec.path, rec.datagrams,
                  (rec.t_last_ns - rec.t_start_ns) / 1e9)
+        if rec.error:
+            self.recording_error = {"name": rec.path.name, "path": str(rec.path), "error": rec.error,
+                                    "datagrams": rec.datagrams}
+            return {"ok": False, "error": f"the recording may be incomplete: {rec.error}", "recording": rec.stats()}
         return {"ok": True, "recording": rec.stats()}
 
     # ================================================================== commands
@@ -762,7 +966,6 @@ class HubApp:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
     async def _command(self, cmd: str, m: dict) -> dict:
-        now = time.monotonic_ns()
         if cmd == "set_mode":
             return self.set_mode(str(m.get("mode")), m.get("device_id"))
         if cmd == "phone":
@@ -787,25 +990,40 @@ class HubApp:
             did = normalize_device_id(m.get("device_id"))
             if did is None or did not in self.udp.phones:
                 return {"ok": False, "error": "unknown phone"}
-            o = self.phone_overrides.setdefault(did, {})
-            for k in ("model_id", "width", "height", "fps", "preview_interval_ms", "calib_interval_ms"):
+            new = {}
+            for k in PHONE_CONFIG_KEYS:            # validated before anything is stored
                 if m.get(k) is not None:
-                    o[k] = m[k]
-            self.udp.send_config(self.udp.phones[did])
-            return {"ok": True, "overrides": o}
+                    try:
+                        new[k] = check_phone_setting(k, m[k], self.layout.id)
+                    except ConfigError as e:
+                        return {"ok": False, "error": str(e)}
+            o = self.phone_overrides.setdefault(did, {})
+            o.update(new)
+            sent = self.udp.send_config(self.udp.phones[did])
+            return {"ok": True, "overrides": o, "sent": sent}
         if cmd == "forget_phone":
             did = normalize_device_id(m.get("device_id"))
             return {"ok": bool(did) and self.udp.forget(did)}
         if cmd == "set_output":
-            return self._set_output(m)
+            return await self._set_output(m)
         if cmd == "set_delay":
             v = m.get("ms")
-            self.settings.delay_ms = None if v is None or v == "auto" else float(v)
+            if v is None or v == "auto":
+                delay = None
+            else:
+                delay = _finite(v)
+                if delay is None:
+                    return {"ok": False, "error": "ms must be a finite number of milliseconds, null or \"auto\""}
+                delay = float(np.clip(delay, 0.0, 1000.0))
+            self.settings.delay_ms = delay
             self._apply_engine_settings()
             self._save_settings()
             return {"ok": True, "delay_ms": self.settings.delay_ms}
         if cmd == "set_filter":
-            self.settings.filter_strength = float(np.clip(float(m.get("strength", 1.0)), 0.1, 10.0))
+            st = _finite(m.get("strength", 1.0))
+            if st is None:
+                return {"ok": False, "error": "strength must be a finite number"}
+            self.settings.filter_strength = float(np.clip(st, 0.1, 10.0))
             self._apply_engine_settings()
             self._save_settings()
             return {"ok": True, "strength": self.settings.filter_strength}
@@ -824,8 +1042,7 @@ class HubApp:
                 self.engine.reset_face_neutral()
             else:
                 self.engine.reset()
-            if self.recorder is not None:
-                self.recorder.event(cmd, now)
+            self._record(lambda rec, t: rec.event(cmd, t))
             return {"ok": True}
         if cmd == "record_start":
             return self.start_recording(m.get("name"))
@@ -837,7 +1054,7 @@ class HubApp:
             return {"ok": True, "state": self.state()}
         return {"ok": False, "error": f"unknown command {cmd!r}"}
 
-    def _set_output(self, m: dict) -> dict:
+    async def _set_output(self, m: dict) -> dict:
         which = m.get("output")
         if which == "livelink":
             c = self.cfg.outputs.livelink
@@ -849,7 +1066,8 @@ class HubApp:
             store = self.settings.vmc
         else:
             return {"ok": False, "error": "output must be livelink or vmc"}
-        for k in keys:
+        new: dict[str, Any] = {}
+        for k in keys:                                   # validate everything before storing anything
             if k not in m or m[k] is None:
                 continue
             cur = getattr(c, k)
@@ -857,6 +1075,8 @@ class HubApp:
             if isinstance(cur, bool):
                 v = bool(v)
             elif isinstance(cur, int):
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not float(v).is_integer():
+                    return {"ok": False, "error": f"{k} must be an integer"}
                 v = int(v)
                 if not 0 < v < 65536:
                     return {"ok": False, "error": "port out of range"}
@@ -864,15 +1084,52 @@ class HubApp:
                 v = str(v).strip()
                 if k in ("host", "subject") and not v:
                     return {"ok": False, "error": f"{k} must not be empty"}
+            new[k] = v
+        host, port = new.get("host", c.host), new.get("port", c.port)
+        ip = None
+        if new.get("enabled", c.enabled):
+            try:      # never resolve per packet: a name is checked here, off the loop (3 s at most)
+                ip = await resolve_ipv4_async(host, port, timeout_s=3.0)
+            except OSError as e:
+                return {"ok": False, "error": f"cannot resolve host {host!r}: {e}"}
+        for k, v in new.items():
             setattr(c, k, v)
             store[k] = v
-        self._make_outputs()
+        self._make_outputs(which, ip)
         self._save_settings()
         return {"ok": True, which: config_to_dict(c)}
 
     # ================================================================== state for the dashboard
-    def _phone_json(self, ph: Phone, now: int) -> dict:
+    def _phone_warnings(self, ph: Phone, d: dict, fs: dict | None) -> list[dict]:
+        """Problems of one phone for the dashboard: ``{"level": "bad" | "warn" | "info", "text"}``
+        from its STATUS and the engine's per-phone FRAME statistics (SPEC 2.2, 5)."""
+        out: list[dict] = []
+        if fs is not None and fs.get("bad_time_recent"):
+            out.append({"level": "bad", "text": "capture timestamps do not match the hub clock (camera timestamp "
+                                                "source UNKNOWN not converted, or a clock jump): frames dropped"})
+        lay = fs.get("layout_id") if fs is not None else None
+        if lay is None:
+            lay = ph.model_layout_id()
+        if lay is not None and lay != self.layout.id:
+            out.append({"level": "bad", "text": f"model layout {lay} does not match the hub layout {self.layout.id}: "
+                                                "its frames are not fused (phones.model_id / hub.layout_id)"})
+        if (d["camera"].get("timestamp_source") or "").upper() == "UNKNOWN":
+            conv = d.get("ts_converted")
+            if conv is False:
+                out.append({"level": "warn", "text": "camera timestamp source UNKNOWN and the timestamps are not "
+                                                     "converted to elapsedRealtime: update the kifive app"})
+            else:
+                out.append({"level": "info", "text": "camera timestamp source UNKNOWN" + (
+                    ": timestamps converted to elapsedRealtime" if conv else "")})
+        if fs is not None and fs.get("uncalibrated"):
+            out.append({"level": "warn", "text": "needs calibration (resolution changed)" if fs.get("in_calibration")
+                        else "not calibrated: not used for the pose"})
+        return out
+
+    def _phone_json(self, ph: Phone, now: int, fusion: dict | None = None) -> dict:
         d = ph.to_json(now)
+        d["fusion"] = fusion
+        d["warnings"] = self._phone_warnings(ph, d, fusion)
         cam = self.calibration.by_device(ph.device_id) if self.calibration is not None else None
         size = ph.camera_size()
         if cam is None:
@@ -893,7 +1150,7 @@ class HubApp:
         return d
 
     def engine_state(self) -> dict:
-        now = time.monotonic_ns()
+        now = clock.now_ns()
         ticks = [t for t in self._tick_times if now - t <= 2e9]
         tick_hz = (len(ticks) - 1) / ((ticks[-1] - ticks[0]) / 1e9) if len(ticks) > 2 and ticks[-1] > ticks[0] else 0.0
         st = self.engine.stats()
@@ -910,8 +1167,7 @@ class HubApp:
                 "pose_age_ms": None if res is None else (now - res.timestamp_ns) / 1e6,
                 "per_camera": {} if res is None else res.per_camera,
                 "contacts": None if res is None else list(res.contacts),
-                "settings": {"delay_ms": self.settings.delay_ms, "filter_strength": self.settings.filter_strength,
-                             "proportions_mode": self.engine.cfg.proportions_mode}}
+                "settings": self.engine_settings()}
 
     def outputs_state(self) -> dict:
         ll, vm = self.cfg.outputs.livelink, self.cfg.outputs.vmc
@@ -921,10 +1177,12 @@ class HubApp:
 
     def state(self) -> dict:
         """Full hub state (``GET /api/state``, WebSocket ``status``)."""
-        now = time.monotonic_ns()
+        now = clock.now_ns()
         phones = sorted(self.udp.phones.values(), key=lambda p: (not p.online, p.name.lower(), p.device_id))
+        fusion = self.engine.device_stats(now)
         wiz = self.calib.status()
         wiz["busy"] = self.calib_busy
+        wiz["last"] = self.calib_last
         wiz["capture"] = (self.collector.status(now) if self.collector is not None else self.last_collector)
         return jsonable({
             "type": "status",
@@ -934,12 +1192,13 @@ class HubApp:
                     "config_path": None if self.cfg.config_path is None else str(self.cfg.config_path),
                     "layout_id": self.layout.id, "model_id": self.cfg.phones.model_id,
                     "time_ns": now},
-            "phones": [self._phone_json(p, now) for p in phones],
+            "phones": [self._phone_json(p, now, fusion.get(p.device_id)) for p in phones],
             "engine": self.engine_state(),
             "outputs": self.outputs_state(),
             "calibration": self.calibration_summary(),
             "wizard": wiz,
             "recording": None if self.recorder is None else self.recorder.stats(),
+            "recording_error": self.recording_error,
             "network": self.udp.stats(),
         })
 
@@ -974,23 +1233,24 @@ class HubApp:
         return out
 
     def pose_message(self, res: PoseResult) -> dict:
-        """Compact pose for the dashboard 3D view."""
+        """Compact pose for the dashboard 3D view (strict JSON: non-finite values become null)."""
         valid = res.valid if res.valid is not None else np.isfinite(res.joints_w).all(axis=1)
         J = np.round(res.joints_w, 3)
         joints = [[float(x), float(y), float(z)] if ok else None for (x, y, z), ok in zip(J.tolist(), valid.tolist())]
-        return {"type": "pose", "seq": self.pose_seq, "t": res.timestamp_ns / 1e9,
+        return jsonable({"type": "pose", "seq": self.pose_seq, "t": res.timestamp_ns / 1e9,
                 "delay_ms": round(res.delay_ns / 1e6, 2),
                 "bones": np.round(res.bone_global_pos, 3).tolist(),
                 "bone_conf": np.round(self._bone_conf(res), 2).tolist(),
                 "observed": None if res.bone_observed is None else res.bone_observed.astype(int).tolist(),
                 "joints": joints, "jconf": np.round(res.joint_conf, 2).tolist(),
                 "curves": {k: round(float(v), 3) for k, v in res.curves.items()},
-                "contacts": [bool(res.contacts[0]), bool(res.contacts[1])]}
+                "contacts": [bool(res.contacts[0]), bool(res.contacts[1])]})
 
     # ================================================================== WebSocket push
-    async def broadcast(self, text: str, *, skip_busy: bool = False) -> None:
+    async def broadcast(self, text: str, *, skip_busy: bool = True) -> None:
         """Send ``text`` to every dashboard. With ``skip_busy`` a client whose previous send has not
-        completed is skipped (pose frames are dropped for slow clients instead of queueing)."""
+        completed is skipped (its frames are dropped instead of queueing, and one slow client does
+        not hold up the others)."""
         clients = [ws for ws in list(self.ws_clients) if not (skip_busy and id(ws) in self._ws_busy)]
         if clients:
             await asyncio.gather(*(self._send_ws(ws, text) for ws in clients))
@@ -1002,10 +1262,21 @@ class HubApp:
         self._ws_busy.add(id(ws))
         try:
             await asyncio.wait_for(ws.send_str(text), timeout=2.0)
-        except Exception:
+        except Exception as e:
+            # a stalled client is closed (the browser then reconnects) rather than silently
+            # dropped from the push list while its socket stays open
             self.ws_clients.discard(ws)
+            log.info("closing a dashboard WebSocket that stopped receiving: %s", type(e).__name__)
+            self.spawn(self._close_ws(ws), name="kf-ws-close")
         finally:
             self._ws_busy.discard(id(ws))
+
+    @staticmethod
+    async def _close_ws(ws: Any) -> None:
+        try:
+            await asyncio.wait_for(ws.close(code=1011, message=b"too slow"), timeout=2.0)
+        except Exception:
+            pass
 
     async def _status_loop(self) -> None:
         period = 1.0 / float(self.cfg.web.status_hz)
@@ -1014,7 +1285,7 @@ class HubApp:
             if not self.ws_clients:
                 continue
             try:
-                text = json.dumps(self.state(), separators=(",", ":"))
+                text = json.dumps(self.state(), separators=(",", ":"), allow_nan=False)
             except Exception:
                 log.exception("status serialisation failed")
                 continue
@@ -1030,19 +1301,18 @@ class HubApp:
                 continue
             last = self.pose_seq
             try:
-                text = json.dumps(self.pose_message(res), separators=(",", ":"))
+                text = json.dumps(self.pose_message(res), separators=(",", ":"), allow_nan=False)
             except Exception:
                 log.exception("pose serialisation failed")
                 continue
-            await self.broadcast(text, skip_busy=True)
+            await self.broadcast(text)
 
     async def _housekeeping_loop(self) -> None:
         while True:
             await asyncio.sleep(1.0)
-            if self.recorder is not None:
-                self.recorder.flush()
+            self._record(lambda rec, t: rec.flush())
             # forget previews of phones that left long ago
-            now = time.monotonic_ns()
+            now = clock.now_ns()
             for did in list(self.previews):
                 ph = self.udp.phones.get(did)
                 if ph is None or not ph.online and now - ph.last_seen_ns > 600e9:
@@ -1054,6 +1324,14 @@ class HubApp:
 
     def recordings(self) -> list[dict]:
         return list_recordings(self.cfg.recordings_dir)
+
+
+def _finite(v: Any) -> float | None:
+    """A number from a command (JSON): ``float(v)`` when finite, else ``None`` (NaN / inf / text)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
 
 
 def _body_edges(lay: Any) -> list[list[int]]:

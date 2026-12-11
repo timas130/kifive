@@ -15,10 +15,18 @@ dependencies = [
     # OpenCV 4.10-4.13 place ChArUco corners ~0.5 px off (SPEC section 9): require >= 4.14.
     "opencv-python-headless>=4.14",
     "aiohttp>=3.9",
+    # The phones get their model from the hub: `kifive-hub models fetch` converts and verifies it,
+    # `models quantize` uses the QNN QDQ recipe of ONNX Runtime >= 1.30 (also the virtual phone).
+    "onnx",
+    "onnxruntime>=1.30",
+    # Limits the BLAS threads of the calibration solves on every platform (calibration/blas.py;
+    # its fallback without threadpoolctl works only on Linux).
+    "threadpoolctl>=3",
 ]
 
 [project.optional-dependencies]
-models = ["onnx", "onnxruntime"]
+# `kifive-hub models quantize --htp-check`: compile for the phones' Hexagon NPU on this PC.
+qnn = ["onnxruntime-qnn"]
 dev = ["pytest", "pytest-asyncio", "python-osc"]
 
 [project.scripts]

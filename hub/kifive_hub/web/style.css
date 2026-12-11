@@ -123,6 +123,10 @@ button.tiny.on { border-color: #2d6a4a; color: var(--ok); }
 .cov i { background: #262d36; }
 .cov i.c1 { background: #2d6a4a; } .cov i.c2 { background: #3ccf7a; }
 .hint { color: var(--warn); font-size: 11px; white-space: normal; }
+.pw { font-size: 11px; white-space: normal; max-width: 380px; }
+.pw.info { color: var(--accent); }
+.confirm { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--warn); border-radius: 6px; font-size: 12px; }
+.confirm .text { white-space: pre-wrap; color: var(--warn); }
 .msg { margin-top: 8px; font-size: 12px; white-space: pre-wrap; }
 #calib-inuse { white-space: pre-wrap; word-break: break-all; }
 

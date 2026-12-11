@@ -65,9 +65,10 @@ beacon_targets = ["192.168.50.255"]
 [phones]
 mode = "track"
 fps = 30
+model_id = "rtmpose-m-halpe26"   # layout 2, like hub.layout_id
 [phones.overrides."9F3C2A1B7D4E5F60"]
 name = "Phone A"
-model_id = "rtmw-l-256"
+model_id = "rtmpose-m-halpe26-a16w8"
 [engine]
 output_fps = 50          # int-valued floats and ints are both accepted
 delay_max_ms = 120
@@ -88,7 +89,7 @@ x = 1
     assert cfg.hub.name == "studio" and cfg.hub.layout_id == 2
     assert cfg.network.udp_port == 40000 and cfg.network.beacon_targets == ["192.168.50.255"]
     assert cfg.phones.mode == "track" and cfg.phones.fps == 30
-    assert cfg.phones.overrides == {"9f3c2a1b7d4e5f60": {"name": "Phone A", "model_id": "rtmw-l-256"}}
+    assert cfg.phones.overrides == {"9f3c2a1b7d4e5f60": {"name": "Phone A", "model_id": "rtmpose-m-halpe26-a16w8"}}
     assert cfg.engine.output_fps == 50.0 and isinstance(cfg.engine.output_fps, float)
     assert cfg.engine.max_reproj_px == 20.0
     assert cfg.outputs.livelink.host == "10.0.0.5" and cfg.outputs.livelink.port == 39600
@@ -108,6 +109,12 @@ x = 1
     ({"phones": {"overrides": {"not-hex": {}}}}, "hex device id"),
     ({"network": []}, "table"),
     ({"outputs": {"livelink": {"port": 70000}}}, "out of range"),
+    # the phones' model must output the keypoint layout the engine fuses (else every FRAME is dropped)
+    ({"phones": {"model_id": "rtmpose-m-halpe26"}}, "layout 2 but the hub fuses layout 1"),
+    ({"hub": {"layout_id": 2}}, "rtmw-m-256.*layout 1 but the hub fuses layout 2"),
+    ({"phones": {"overrides": {"ab": {"model_id": "rtmpose-m-halpe26-a16w8"}}}}, "overrides.ab.model_id"),
+    ({"phones": {"overrides": {"ab": {"fps": "60fps"}}}}, "overrides.ab.fps must be an integer"),
+    ({"phones": {"fps": 0}}, r"phones.fps must be in \[1, 240\]"),
 ])
 def test_invalid_values_raise(doc: dict, match: str) -> None:
     with pytest.raises(ConfigError, match=match):
@@ -167,3 +174,22 @@ def test_hub_identity_is_persistent(tmp_path: Path) -> None:
     cfg.hub.id, cfg.hub.name = "C0FFEE12", "studio-pc"
     assert hub_identity(cfg) == ("c0ffee12", "studio-pc")
     json.dumps(config_to_dict(cfg))
+
+
+def test_dashboard_settings_with_non_finite_values_load_as_defaults(tmp_path: Path) -> None:
+    """An older hub stored NaN (Python's json writes it); a hand edit may put anything there."""
+    p = tmp_path / "dashboard.json"
+    p.write_text('{"filter_strength": NaN, "delay_ms": Infinity, "proportions_mode": "giant", '
+                 '"phone_names": {"00000000000000aa": "Left", "00000000000000bb": 7}}')
+    s = DashboardSettings.load(p)
+    assert s.filter_strength == 1.0 and s.delay_ms is None and s.proportions_mode is None
+    assert s.phone_names == {"00000000000000aa": "Left"}
+    p.write_text('{"filter_strength": "x", "delay_ms": "60"}')
+    s = DashboardSettings.load(p)
+    assert s.filter_strength == 1.0 and s.delay_ms is None
+    p.write_text('{"filter_strength": 2, "delay_ms": 80}')
+    s = DashboardSettings.load(p)
+    assert s.filter_strength == 2.0 and s.delay_ms == 80.0
+    s.filter_strength = float("nan")
+    with pytest.raises(ValueError):                      # never written again
+        s.save(p)

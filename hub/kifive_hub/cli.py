@@ -24,11 +24,11 @@ import asyncio
 import json
 import logging
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .clock import now_s
 from .config import ConfigError, HubConfig, config_to_dict, load_config
 from .protocol import PORT_LIVELINK, PORT_UDP, PORT_VMC
 
@@ -126,6 +126,7 @@ def _cmd_run(gargs: argparse.Namespace, argv: list[str]) -> int:
         cfg.engine.output_fps = a.fps
     if a.layout:
         cfg.hub.layout_id = a.layout
+    cfg.validate()                                       # e.g. --layout against phones.model_id
     from .app import HubApp
 
     app = HubApp(cfg, load_calibration=not a.no_calibration)
@@ -205,6 +206,10 @@ def _cmd_sim(gargs: argparse.Namespace, argv: list[str]) -> int:
     p.add_argument("--room-poses", type=int, default=d.room_poses, help="board poses in the extrinsics step")
     p.add_argument("--supersample", type=int, default=d.supersample, help="board render supersampling (1 or 2)")
     p.add_argument("--no-face", action="store_true", help="keep the face still")
+    p.add_argument("--ts-unknown", metavar="I[,I...]", default="",
+                   help="phones (0-based indices) whose camera timestamp source is UNKNOWN (uptime base)")
+    p.add_argument("--ts-no-convert", action="store_true",
+                   help="those phones send the uptime-base timestamps unconverted (an old app: bad_time on the hub)")
     p.add_argument("--duration", type=float, default=None, help="stop after this many seconds")
     p.add_argument("--gt-out", metavar="FILE", help="write the ground-truth calibration.json here")
     p.add_argument("--install-gt", action="store_true",
@@ -212,6 +217,10 @@ def _cmd_sim(gargs: argparse.Namespace, argv: list[str]) -> int:
     p.add_argument("--stats-every", type=float, default=5.0, help="print a status line every N s (0 = never)")
     p.add_argument("--t0-ns", type=int, default=None, help=argparse.SUPPRESS)       # tests: shared actor time origin
     a = p.parse_args(argv)
+    try:
+        ts_unknown = tuple(int(x) for x in a.ts_unknown.split(",") if x.strip())
+    except ValueError:
+        p.error(f"--ts-unknown: expected phone indices like 0,2, got {a.ts_unknown!r}")
     cfg = _load(gargs)
 
     async def run() -> int:
@@ -234,7 +243,7 @@ def _cmd_sim(gargs: argparse.Namespace, argv: list[str]) -> int:
                        portrait=not a.landscape, noise_px=a.noise_px, outlier_prob=a.outliers, loss=a.loss,
                        latency_ms=a.latency_ms, jitter_ms=a.jitter_ms, board_step=a.board_step,
                        board_hold_s=a.board_hold, room_poses=a.room_poses, supersample=a.supersample, t0_ns=a.t0_ns,
-                       actor=ActorConfig(face=not a.no_face))
+                       ts_unknown=ts_unknown, ts_convert=not a.ts_no_convert, actor=ActorConfig(face=not a.no_face))
         # the simulator is timing-critical Python: hand the GIL back to the event loop sooner when
         # the JPEG render threads are busy (default switch interval 5 ms)
         sys.setswitchinterval(0.001)
@@ -257,10 +266,10 @@ def _cmd_sim(gargs: argparse.Namespace, argv: list[str]) -> int:
                 r = await sim.install_ground_truth(save=True, timeout_s=15.0)
                 print("ground-truth calibration installed on the hub" if r.get("ok")
                       else f"could not install the ground truth: {r.get('error')}", flush=True)
-            t_end = time.monotonic() + a.duration if a.duration else None
-            next_stats = time.monotonic() + a.stats_every if a.stats_every > 0 else None
+            t_end = now_s() + a.duration if a.duration else None
+            next_stats = now_s() + a.stats_every if a.stats_every > 0 else None
             while not stop.is_set():
-                now = time.monotonic()
+                now = now_s()
                 if t_end is not None and now >= t_end:
                     break
                 if next_stats is not None and now >= next_stats:
@@ -300,6 +309,13 @@ def _cmd_virtual_phone(gargs: argparse.Namespace, argv: list[str]) -> int:
     p.add_argument("--duration", type=float, default=None, help="stop after this many seconds")
     a = p.parse_args(argv)
     cfg = _load(gargs)
+    try:
+        import onnxruntime  # noqa: F401  (the phone pipeline runs on it)
+    except ImportError as e:
+        from .models import missing_dependency_message
+
+        print(f"kifive-hub virtual-phone: {missing_dependency_message(e)}", file=sys.stderr)
+        return 2
 
     async def run() -> int:
         from .net.phone import discover_hub
@@ -333,10 +349,10 @@ def _cmd_virtual_phone(gargs: argparse.Namespace, argv: list[str]) -> int:
                 loop.add_signal_handler(sig, stop.set)
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
-        t_end = time.monotonic() + a.duration if a.duration else None
+        t_end = now_s() + a.duration if a.duration else None
         try:
             while not stop.is_set() and not vp.finished:
-                if t_end is not None and time.monotonic() >= t_end:
+                if t_end is not None and now_s() >= t_end:
                     break
                 try:
                     await asyncio.wait_for(stop.wait(), 0.25)

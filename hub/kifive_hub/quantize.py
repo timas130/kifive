@@ -608,8 +608,8 @@ def _require_ort_quantization() -> Any:
             get_qnn_qdq_config, qnn_preprocess_model)
         from onnxruntime.quantization.shape_inference import quant_pre_process  # noqa: F401
     except ImportError as e:  # pragma: no cover - depends on the environment
-        raise QuantizeError("quantization needs onnx and onnxruntime >= 1.30 "
-                            "(pip install 'kifive-hub[models]')") from e
+        raise QuantizeError("quantization needs onnx and onnxruntime >= 1.30, dependencies of the hub: "
+                            "reinstall it (pip install -e hub, or pip install onnx 'onnxruntime>=1.30')") from e
     parts = ort.__version__.split(".")
     try:
         major, minor = int(parts[0]), int(parts[1])
@@ -1124,7 +1124,7 @@ def compile_for_htp(model: Path | str, soc_model: str | int,
     res: dict[str, Any] = {"ok": False, "soc_model": soc,
                            "htp_arch": HTP_ARCH_BY_SOC.get(soc, "?")}
     if not htp_available():
-        res.update(skipped=True, error="onnxruntime-qnn is not installed")
+        res.update(skipped=True, error="onnxruntime-qnn is not installed (pip install -e 'hub[qnn]')")
         return res
     import onnx
 
@@ -1172,7 +1172,7 @@ def run_on_htp(model: Path | str, soc_model: str | int,
     HTP of ``soc_model``; about 4 s per RTMW-m inference) over ``(n, 3, H, W)`` crops.
     Returns ``[[simcc_x, simcc_y], ...]``."""
     if not htp_available():
-        raise QuantizeError("onnxruntime-qnn is not installed")
+        raise QuantizeError("onnxruntime-qnn is not installed (pip install -e 'hub[qnn]')")
     ort, _, _ = _qnn_devices()
     sess = ort.InferenceSession(str(model), sess_options=_qnn_session_options(str(soc_model), {}))
     return _run_all(sess, crops)

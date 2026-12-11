@@ -17,10 +17,21 @@ phone uses a single socket, SPEC 3), and every reply goes there.
 * **FRAME**: decoded, its effective capture time (SPEC 2.2) mapped to hub time with the clock
   model and handed to ``on_frame(phone, pkt, t_capture_hub_ns, t_recv_hub_ns)``. Frames that arrive
   before the clock model is ready are counted and dropped.
+* **Clock jumps**: when a phone's clock model restarts (3 consecutive pongs far off the model:
+  phone reboot, hub suspend), the phone is re-synced at the fast rate and ``on_event("clock_reset")``
+  lets the app forget the frames mapped with the old model.
 * **Liveness**: a phone with no packet for ``phone_timeout_s`` (3 s) is offline (kept in the
   registry, not pinged).
 * **Stats** per phone: frame rate, loss from ``frame_seq`` gaps (u32 wrap, reordering and phone
-  restarts handled), latency percentiles (arrival - capture), inference time, clock statistics.
+  restarts handled), latency percentiles (arrival - capture, plausible values only, SPEC 2.2),
+  inference time, clock statistics.
+
+Every hub timestamp comes from :func:`kifive_hub.clock.now_ns` (SPEC 2.2). The socket is made by
+:func:`make_udp_socket`: on Windows it disables the reporting of ICMP port-unreachable as
+``WSAECONNRESET`` on later receives (``SIO_UDP_CONNRESET``), which otherwise stops the
+ProactorEventLoop's datagram read loop for good on Python < 3.13.16 / 3.14.8 (one phone app
+closing would cut off every phone). As a safety net the endpoint is re-created when nothing has
+been received for ``rx_watchdog_s`` while phones are online.
 
 The beacon (SPEC 4.6) goes to ``255.255.255.255`` and to the directed broadcast address of every
 IPv4 interface, enumerated with ``SIOCGIFADDR`` / ``SIOCGIFNETMASK`` ioctls (Linux, macOS, BSD)
@@ -35,7 +46,6 @@ import logging
 import socket
 import struct
 import sys
-import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -44,6 +54,7 @@ from typing import Any
 import numpy as np
 
 from .. import protocol as P
+from ..clock import now_ns, now_s
 from ..clocksync import ClockModel
 from ..config import NetworkConfig
 
@@ -54,8 +65,10 @@ __all__ = [
     "UdpHub",
     "beacon_payload",
     "broadcast_targets",
+    "disable_udp_connreset",
     "ipv4_interfaces",
     "local_ip_toward",
+    "make_udp_socket",
     "normalize_device_id",
     "parse_beacon",
 ]
@@ -63,6 +76,10 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 _U32 = 1 << 32
+
+#: A FRAME's latency (arrival - mapped capture time) outside this range is physically impossible
+#: (SPEC 2.2: the engine drops such frames as ``bad_time``); it is not added to the statistics.
+LATENCY_PLAUSIBLE_NS = (-100_000_000, 1_000_000_000)
 
 
 def normalize_device_id(v: Any) -> str | None:
@@ -152,6 +169,35 @@ def _pct(values: Iterable[float], qs: tuple[float, ...]) -> list[float | None]:
     return [float(v) for v in np.percentile(a, qs)]
 
 
+# HELLO / STATUS bodies come from any host on the LAN: the dashboard only gets values of the
+# documented types (SPEC 4.3), anything else becomes None.
+def _num(v: Any) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if np.isfinite(f) else None
+
+
+def _int(v: Any) -> int | None:
+    f = _num(v)
+    return None if f is None or not f.is_integer() else int(f)
+
+
+def _str(v: Any, max_len: int = 200) -> str | None:
+    return v[:max_len] if isinstance(v, str) else None
+
+
+def _bool(v: Any) -> bool | None:
+    return v if isinstance(v, bool) else None
+
+
+_CAMERA_FIELDS: dict[str, Callable[[Any], Any]] = {
+    "camera_id": _str, "width": _int, "height": _int, "fps": _num, "timestamp_source": _str,
+    "sensor_orientation": _int, "upright_rotation_deg": _num, "focus_locked": _bool, "exposure_locked": _bool,
+    "exposure_ns": _int, "iso": _int}
+_MODEL_FIELDS: dict[str, Callable[[Any], Any]] = {"id": _str, "layout_id": _int, "backend": _str, "loaded": _bool}
+
+
 @dataclass
 class Phone:
     """Registry entry of one phone."""
@@ -178,6 +224,9 @@ class Phone:
     pings_sent: int = 0
     pongs: int = 0
     pongs_rejected: int = 0
+    # the accepted pongs behind the current clock model, (t_hub_send, t_phone_recv, t_phone_send,
+    # t_hub_recv): a recording starts with them so that replay maps frames like the live hub
+    pong_log: deque = field(default_factory=deque)
     # frames
     seq: SeqTracker = field(default_factory=SeqTracker)
     frames: int = 0
@@ -242,6 +291,14 @@ class Phone:
             return [float(v) for v in h[:5]]
         return None
 
+    def upright_deg(self) -> float | None:
+        """``camera.upright_rotation_deg`` from HELLO / STATUS (SPEC 4.7), if the phone sent a number."""
+        return _num(self.camera.get("upright_rotation_deg"))
+
+    def model_layout_id(self) -> int | None:
+        """``model.layout_id`` from STATUS: the keypoint layout of the model the phone runs."""
+        return _int(self.model.get("layout_id"))
+
     def fps(self, now_ns: int, window_s: float = 2.0) -> float:
         a = [t for t in self.arrivals if now_ns - t <= window_s * 1e9]
         if len(a) < 2:
@@ -264,32 +321,31 @@ class Phone:
         cs = self.clock.stats()
         cs["offset_now_ms"] = self.clock.offset_at(now_ns) / 1e6 if self.clock.ready else None
         st = self.phone_stats
-        infer = float(np.median(self.infer_ms)) if self.infer_ms else st.get("infer_ms")
+        infer = float(np.median(self.infer_ms)) if self.infer_ms else _num(st.get("infer_ms"))
         cam = self.camera
         return {
             "device_id": self.device_id,
             "name": self.name,
             "online": self.online,
             "addr": None if self.addr is None else f"{self.addr[0]}:{self.addr[1]}",
-            "state": self.state,
+            "state": _str(self.state),
             "desired_mode": self.last_config.get("mode"),
             "configured": self.configured,
-            "device_model": self.info.get("device_model"),
-            "soc": self.info.get("soc"),
-            "android_sdk": self.info.get("android_sdk"),
-            "app_version": self.info.get("app_version"),
-            "camera": {k: cam.get(k) for k in ("camera_id", "width", "height", "fps", "timestamp_source",
-                                               "sensor_orientation", "upright_rotation_deg", "focus_locked",
-                                               "exposure_locked", "exposure_ns", "iso")},
-            "model": {k: self.model.get(k) for k in ("id", "layout_id", "backend", "loaded")},
+            "device_model": _str(self.info.get("device_model")),
+            "soc": _str(self.info.get("soc")),
+            "android_sdk": _int(self.info.get("android_sdk")),
+            "app_version": _str(self.info.get("app_version")),
+            "camera": {k: f(cam.get(k)) for k, f in _CAMERA_FIELDS.items()},
+            "model": {k: f(self.model.get(k)) for k, f in _MODEL_FIELDS.items()},
             "fps": round(self.fps(now_ns), 2),
-            "phone_fps": st.get("fps"),
+            "phone_fps": _num(st.get("fps")),
             "infer_ms": None if infer is None else round(float(infer), 2),
-            "dropped": st.get("dropped"),
-            "battery_pct": st.get("battery_pct"),
-            "battery_temp_c": st.get("battery_temp_c"),
-            "thermal_status": st.get("thermal_status"),
-            "charging": st.get("charging"),
+            "dropped": _int(st.get("dropped")),
+            "battery_pct": _num(st.get("battery_pct")),
+            "battery_temp_c": _num(st.get("battery_temp_c")),
+            "thermal_status": _int(st.get("thermal_status")),
+            "charging": _bool(st.get("charging")),
+            "ts_converted": None if self.last_frame is None else self.last_frame.ts_converted,
             "frames": self.frames,
             "frames_no_clock": self.frames_no_clock,
             "loss_pct": round(100.0 * self.seq.loss_ratio(), 2),
@@ -315,10 +371,65 @@ class Phone:
 _LOCAL_IP_CACHE: dict[str, tuple[float, str]] = {}
 
 
+#: ``WSAIoctl`` control codes (mstcpip.h): report ICMP port / network unreachable on later receives.
+SIO_UDP_CONNRESET = 0x9800000C
+SIO_UDP_NETRESET = 0x9800000F
+
+
+def disable_udp_connreset(sock: socket.socket) -> bool:
+    """Windows: stop reporting ICMP "port unreachable" (and "network unreachable") of an earlier
+    ``sendto`` as a ``WSAECONNRESET`` on the next receive of this UDP socket. Python's
+    ``socket.ioctl`` does not accept these codes, so ``WSAIoctl`` is called through ctypes.
+    Returns ``True`` when both were disabled (always ``False`` on other platforms, which do not
+    report ICMP errors on unconnected UDP sockets)."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    try:
+        ws2 = ctypes.WinDLL("ws2_32")
+        fn = ws2.WSAIoctl
+        fn.argtypes = [ctypes.c_size_t, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+                       ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+    except (OSError, AttributeError) as e:
+        log.warning("cannot disable UDP connection-reset reports: %s", e)
+        return False
+    ok = True
+    for code in (SIO_UDP_CONNRESET, SIO_UDP_NETRESET):
+        off = ctypes.c_uint32(0)                         # FALSE
+        returned = ctypes.c_uint32(0)
+        if fn(sock.fileno(), code, ctypes.byref(off), ctypes.sizeof(off), None, 0, ctypes.byref(returned),
+              None, None) != 0:
+            log.warning("WSAIoctl(0x%08X) failed: error %d", code, ws2.WSAGetLastError())
+            ok = False
+    return ok
+
+
+def make_udp_socket(host: str, port: int, rcvbuf: int = 4 << 20) -> socket.socket:
+    """A non-blocking IPv4 UDP socket bound to ``(host, port)`` for an asyncio datagram endpoint:
+    ``SO_RCVBUF`` raised to ``rcvbuf`` (bursts of FRAMEs from many phones) and, on Windows,
+    connection-reset reports disabled (:func:`disable_udp_connreset`)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        if rcvbuf:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(rcvbuf))
+            except OSError:
+                pass
+        disable_udp_connreset(sock)
+        sock.bind((host, int(port)))
+        sock.setblocking(False)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
 def local_ip_toward(remote_ip: str) -> str:
     """The local IPv4 address the OS would use to reach ``remote_ip`` (no packet is sent)."""
     hit = _LOCAL_IP_CACHE.get(remote_ip)
-    now = time.monotonic()
+    now = now_s()
     if hit is not None and now - hit[0] < 30.0:
         return hit[1]
     ip = "127.0.0.1"
@@ -428,8 +539,8 @@ class UdpHub(asyncio.DatagramProtocol):
 
     def __init__(self, cfg: NetworkConfig, *, config_for: ConfigFn, on_frame: FrameFn | None = None,
                  on_datagram: DatagramFn | None = None, on_event: EventFn | None = None,
-                 clock: Callable[[], int] = time.monotonic_ns, validate_pongs: bool = True,
-                 max_pending_pings: int = 32) -> None:
+                 clock: Callable[[], int] = now_ns, validate_pongs: bool = True,
+                 max_pending_pings: int = 32, rx_watchdog_s: float = 2.0) -> None:
         self.cfg = cfg
         self.config_for = config_for
         self.on_frame = on_frame
@@ -438,6 +549,8 @@ class UdpHub(asyncio.DatagramProtocol):
         self._clock = clock
         self.validate_pongs = bool(validate_pongs)
         self.max_pending_pings = int(max_pending_pings)
+        # below the liveness timeout, so that the phones are still "online" when it fires
+        self.rx_watchdog_ns = int(min(float(rx_watchdog_s), 0.67 * float(cfg.phone_timeout_s)) * 1e9)
         self.phones: dict[str, Phone] = {}
         self.transport: asyncio.DatagramTransport | None = None
         self.port: int | None = None
@@ -448,22 +561,49 @@ class UdpHub(asyncio.DatagramProtocol):
         self.packets_out = 0
         self.send_errors = 0
         self.handler_errors = 0
+        self.tap_errors = 0
+        self.socket_errors = 0
+        self.reopens = 0
+        self.last_rx_ns = 0
+        self._reopened_ns = 0
+        self._error_logged_ns: int | None = None
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
         """Bind the socket and start the ping and liveness tasks."""
         loop = asyncio.get_running_loop()
-        self.transport, _ = await loop.create_datagram_endpoint(lambda: self, local_addr=(self.cfg.bind, int(self.cfg.udp_port)))
-        sock = self.transport.get_extra_info("socket")
-        if sock is not None:
-            try:      # bursts of FRAMEs from many phones: a larger receive buffer avoids drops
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
-            except OSError:
-                pass
-        self.port = int(self.transport.get_extra_info("sockname")[1])
+        sock = make_udp_socket(self.cfg.bind, int(self.cfg.udp_port))
+        self.transport, _ = await loop.create_datagram_endpoint(lambda: self, sock=sock)
+        self.port = int(sock.getsockname()[1])
+        self._reopened_ns = self._clock()
         self._tasks = [asyncio.create_task(self._ping_loop(), name="kf-ping"),
                        asyncio.create_task(self._liveness_loop(), name="kf-liveness")]
         log.info("UDP listening on %s:%d", self.cfg.bind, self.port)
+
+    async def reopen(self) -> bool:
+        """Replace the socket and transport, on the same port (the receive watchdog's remedy for a
+        transport whose read loop has stopped). Returns ``True`` when the new endpoint is up."""
+        self.reopens += 1
+        self._reopened_ns = self._clock()
+        old, self.transport = self.transport, None
+        if old is not None:
+            old.close()                                  # the socket is closed by a later loop callback
+        loop = asyncio.get_running_loop()
+        for attempt in range(40):
+            try:
+                sock = make_udp_socket(self.cfg.bind, int(self.port or self.cfg.udp_port))
+                break
+            except OSError as e:
+                if attempt == 39:
+                    log.error("cannot re-create the UDP endpoint on port %s: %s", self.port, e)
+                    return False
+                await asyncio.sleep(0.05)
+        try:
+            self.transport, _ = await loop.create_datagram_endpoint(lambda: self, sock=sock)
+        except BaseException:
+            sock.close()
+            raise
+        return True
 
     def attach_transport(self, transport: asyncio.DatagramTransport | None) -> None:
         """Use an existing transport (tests / replay); no background tasks are started."""
@@ -488,6 +628,7 @@ class UdpHub(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         t = self._clock()
+        self.last_rx_ns = t
         try:
             self.handle(data, addr, t)
         except Exception:                                   # never let one packet kill the endpoint
@@ -495,8 +636,14 @@ class UdpHub(asyncio.DatagramProtocol):
             log.exception("error handling a datagram from %s", addr)
 
     def error_received(self, exc: Exception) -> None:
-        # ICMP port unreachable (phone app closed) shows up here on some platforms.
-        log.debug("UDP error: %s", exc)
+        # ICMP port unreachable (a phone app closed) where the platform reports it; on a Windows
+        # ProactorEventLoop of an affected Python this used to stop the read loop (see the
+        # module docstring), so it is not hidden at debug level
+        self.socket_errors += 1
+        now = self._clock()
+        if self._error_logged_ns is None or now - self._error_logged_ns > 10_000_000_000:
+            self._error_logged_ns = now
+            log.warning("UDP socket error (%d so far): %s", self.socket_errors, exc)
 
     # ------------------------------------------------------------------ dispatch
     def handle(self, data: bytes, addr: tuple[str, int] | None, t_recv_ns: int) -> None:
@@ -504,7 +651,12 @@ class UdpHub(asyncio.DatagramProtocol):
         self.packets_in += 1
         self.bytes_in += len(data)
         if self.on_datagram is not None:
-            self.on_datagram(data, t_recv_ns)
+            try:                                         # the recorder tap must never stop the intake
+                self.on_datagram(data, t_recv_ns)
+            except Exception:
+                self.tap_errors += 1
+                if self.tap_errors == 1:
+                    log.exception("datagram tap failed (logged once)")
         msg = P.decode(data)
         if msg is None:
             self.packets_bad += 1
@@ -589,7 +741,9 @@ class UdpHub(asyncio.DatagramProtocol):
             return
         t_cap = ph.clock.phone_to_hub(pkt.effective_ts_ns)
         ph.last_capture_hub_ns = t_cap
-        ph.latency_ns.append(t - t_cap)
+        lo, hi = LATENCY_PLAUSIBLE_NS
+        if lo <= t - t_cap <= hi:                    # else the engine drops it as bad_time
+            ph.latency_ns.append(t - t_cap)
         if self.on_frame is not None:
             self.on_frame(ph, pkt, t_cap, t)
 
@@ -599,8 +753,21 @@ class UdpHub(asyncio.DatagramProtocol):
         if self.validate_pongs and (t_send is None or t_send != pong.t_hub_send_ns):
             ph.pongs_rejected += 1
             return
+        resets = ph.clock.resets
         if ph.clock.add_pong(pong.t_hub_send_ns, pong.t_phone_recv_ns, pong.t_phone_send_ns, t):
             ph.pongs += 1
+            if ph.clock.resets != resets:
+                # the clock model restarted (phone or hub clock jump): re-sync at the fast rate and
+                # let the app forget the frames mapped with the old model
+                ph.pong_log.clear()
+                ph.latency_ns.clear()
+                ph.sync_fast_until_ns = t + int(self.cfg.sync_fast_s * 1e9)
+                ph.next_ping_ns = t
+                log.warning("phone %s (%s): clock jump, clock model restarted", ph.device_id, ph.name)
+                self._event("clock_reset", ph)
+            ph.pong_log.append((pong.t_hub_send_ns, pong.t_phone_recv_ns, pong.t_phone_send_ns, t))
+            while len(ph.pong_log) > ph.clock.num_samples:           # the model keeps its newest samples
+                ph.pong_log.popleft()
         else:
             ph.pongs_rejected += 1
         if not ph.configured and t - ph.config_sent_ns > self.cfg.config_resend_s * 1e9:
@@ -636,8 +803,17 @@ class UdpHub(asyncio.DatagramProtocol):
         return ok
 
     def send_config_all(self) -> int:
-        """Re-send CONFIG to every online phone (after a mode or settings change)."""
-        return sum(1 for ph in self.phones.values() if ph.online and self.send_config(ph))
+        """Re-send CONFIG to every online phone (after a mode or settings change); one phone whose
+        CONFIG cannot be built does not keep the others from getting theirs."""
+        n = 0
+        for ph in list(self.phones.values()):
+            if not ph.online:
+                continue
+            try:
+                n += bool(self.send_config(ph))
+            except Exception:
+                log.exception("CONFIG for %s not sent", ph.device_id)
+        return n
 
     def send_command(self, device_id: str, cmd: dict) -> bool:
         """Send a COMMAND (SPEC 4.4) to one phone; ``False`` if it is unknown / has no address."""
@@ -686,16 +862,29 @@ class UdpHub(asyncio.DatagramProtocol):
                 ph.pending_pings.clear()
                 self._event("offline", ph)
 
+    def receive_stalled(self, now: int) -> bool:
+        """``True`` when phones are online but nothing has been received for the watchdog time
+        (since the last datagram or the last (re)open): the transport no longer reads."""
+        if self.transport is None or not any(p.online for p in self.phones.values()):
+            return False
+        return now - max(self.last_rx_ns, self._reopened_ns) > self.rx_watchdog_ns
+
     async def _liveness_loop(self) -> None:
         while True:
-            self.check_liveness(self._clock())
+            now = self._clock()
+            if self.receive_stalled(now):
+                log.warning("nothing received for %.1f s while phones are online: re-creating the UDP endpoint",
+                            (now - max(self.last_rx_ns, self._reopened_ns)) / 1e9)
+                await self.reopen()
+            self.check_liveness(now)
             await asyncio.sleep(0.25)
 
     # ------------------------------------------------------------------ stats
     def stats(self) -> dict:
         return {"port": self.port, "packets_in": self.packets_in, "bytes_in": self.bytes_in,
                 "packets_bad": self.packets_bad, "packets_out": self.packets_out, "send_errors": self.send_errors,
-                "handler_errors": self.handler_errors, "phones": len(self.phones),
+                "handler_errors": self.handler_errors, "tap_errors": self.tap_errors,
+                "socket_errors": self.socket_errors, "reopens": self.reopens, "phones": len(self.phones),
                 "online": sum(1 for p in self.phones.values() if p.online)}
 
 
@@ -723,7 +912,7 @@ class BeaconSender:
         self.errors = 0
 
     def targets(self) -> list[str]:
-        now = time.monotonic()
+        now = now_s()
         if now - self._targets_t > self.refresh_s:
             try:
                 self._targets = (broadcast_targets(self.extra) if self.include_broadcast

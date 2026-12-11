@@ -13,10 +13,10 @@
   <div class="hubinfo"><span id="conn" class="dot"></span><span id="hubname">connecting ...</span></div>
   <div class="spacer"></div>
   <div class="segmented" id="modes" title="Mode of all phones">
-    <button data-mode="idle">Idle</button>
-    <button data-mode="preview">Preview</button>
-    <button data-mode="track">Track</button>
-    <button data-mode="calibrate">Calibrate</button>
+    <button data-mode="idle" title="Camera off">Idle</button>
+    <button data-mode="preview" title="Preview JPEGs and, while the model runs, keypoints: the pose is fused and streamed">Preview</button>
+    <button data-mode="track" title="Keypoints at full rate (and previews if enabled)">Track</button>
+    <button data-mode="calibrate" title="Full-size JPEGs for the calibration wizard">Calibrate</button>
   </div>
   <button id="rec" class="rec" title="Record the raw phone data (.kfrec) for replay">Record</button>
   <span id="recinfo" class="muted mono small"></span>
@@ -42,7 +42,7 @@
     <section class="card" id="engine-card">
       <h2>Engine</h2>
       <div class="kv" id="engine-stats"></div>
-      <div class="row"><span class="lbl">Delay</span>
+      <div class="row" title="Adaptive: p90 capture-to-arrival latency + one frame interval + 5 ms, over the phones that contribute"><span class="lbl">Delay</span>
         <label class="small"><input type="checkbox" id="delay-auto" checked> adaptive</label>
         <input type="range" id="delay-ms" min="10" max="150" step="1" value="40"><span id="delay-val" class="mono small"></span></div>
       <div class="row"><span class="lbl">Filter strength</span>
@@ -93,10 +93,11 @@
   </section>
 
   <section class="card wide">
-    <h2>Camera previews <span class="grow"></span><span class="muted small">2D keypoints of the frame captured with each image</span>
+    <h2>Camera previews <span class="grow"></span><span class="muted small">2D keypoints of the frame captured with each image (Preview and Track mode)</span>
       <label class="small"><input type="checkbox" id="opt-upright" checked> upright</label></h2>
     <div class="previews" id="previews"></div>
-    <div id="previews-empty" class="empty">Previews appear in Preview, Track and Calibrate mode.</div>
+    <div id="previews-empty" class="empty">Previews appear in Preview, Track and Calibrate mode. In Preview mode the
+      phones also send keypoints whenever their model runs, so the pose is fused and streamed as in Track mode.</div>
   </section>
 
   <section class="card wide" id="calib-card">
@@ -110,16 +111,20 @@
       </div>
       <div class="step" data-step="extrinsics">
         <h3>2 &middot; Extrinsics</h3>
-        <p>Hold the board still (about 1 s) at many places, each seen by two or more phones.</p>
+        <p>Hold the board (about 1 s) at many places, each seen by two or more phones.</p>
         <div class="row"><button class="primary" data-act="step" data-arg="extrinsics">Start capture</button>
           <button data-act="extrinsics">Compute</button><button class="tiny" data-act="reset" data-arg="extrinsics">Reset</button></div>
         <div class="small muted" id="ext-groups"></div>
+        <div class="confirm hidden" id="ext-confirm"><div class="text"></div>
+          <div class="row"><button class="primary" data-act="apply" title="Use the new extrinsics">Apply</button>
+            <button class="tiny" data-act="reset" data-arg="extrinsics">Discard</button></div></div>
       </div>
       <div class="step" data-step="floor">
         <h3>3 &middot; Floor</h3>
         <p>Lay the board flat on the floor, printed side up (origin = its corner) - or walk around in Track mode.</p>
         <div class="row"><button class="primary" data-act="step" data-arg="floor">Start capture</button>
-          <button data-act="floor">Set from board</button></div>
+          <button data-act="floor">Set from board</button>
+          <button class="tiny" data-act="reset" data-arg="floor" title="Forget the floor frames captured so far">Reset</button></div>
         <div class="row"><button data-act="feet" title="Walk around the volume in Track mode">Floor from feet</button>
           <button data-act="refine" title="Optional: refine the camera poses from 30 s of tracking">Refine (30 s)</button>
           <button class="tiny" data-act="cancel_capture">Cancel</button></div>
@@ -128,7 +133,7 @@
       <div class="step" data-step="save">
         <h3>4 &middot; Save</h3>
         <p id="calib-inuse" class="mono small"></p>
-        <div class="row"><button class="primary" data-act="save">Save &amp; use</button>
+        <div class="row"><button class="primary" data-act="save" id="calib-save">Save &amp; use</button>
           <button data-act="step" data-arg="idle">Stop capture</button>
           <button data-act="revert" title="Reload calibration.json">Revert</button>
           <a class="btn" href="/api/calibration/file" download="calibration.json">Download</a></div>

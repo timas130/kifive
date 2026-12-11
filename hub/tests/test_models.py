@@ -14,6 +14,7 @@ import io
 import json
 import os
 import socketserver
+import sys
 import threading
 import zipfile
 from contextlib import redirect_stdout
@@ -480,3 +481,29 @@ def test_cli_list_and_fetch(zip_cache, tmp_path, capsys):
         models.cli_main(["--data-dir", str(tmp_path), "list"])
     line = [ln for ln in buf.getvalue().splitlines() if "rtmpose-m-halpe26" in ln][0]
     assert "MB" in line
+
+
+def test_cli_reports_a_missing_onnx_package(zip_cache, tmp_path, monkeypatch, capsys):
+    """A broken install (onnx / onnxruntime are hub dependencies) gives a hint, not a traceback."""
+    _need_zips(zip_cache, models.CATALOG["rtmpose-m-halpe26"], models.DETECTOR)
+    monkeypatch.setitem(sys.modules, "onnx", None)                # `import onnx` raises ImportError
+    rc = models.cli_main(["fetch", "rtmpose-m-halpe26", "--cache-dir", str(zip_cache)], data_dir=tmp_path)
+    err = capsys.readouterr().err
+    assert rc == 2 and "'onnx' is missing" in err and "pip install" in err
+    assert not (tmp_path / "models" / "rtmpose-m-halpe26" / "meta.json").exists()
+
+
+def test_cli_default_data_dir_is_the_hubs(monkeypatch, tmp_path):
+    monkeypatch.delenv("KIFIVE_DATA_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert models._default_data_dir() == tmp_path / ".kifive"
+    monkeypatch.setenv("KIFIVE_DATA_DIR", str(tmp_path / "d"))
+    assert models._default_data_dir() == tmp_path / "d"
+
+
+def test_catalog_layout_of_models_and_variants():
+    assert models.catalog_layout_id("rtmw-m-256") == 1
+    assert models.catalog_layout_id("rtmpose-m-halpe26") == 2
+    assert models.catalog_layout_id("rtmpose-m-halpe26-a16w8") == 2
+    assert models.catalog_layout_id("my-own-model") is None

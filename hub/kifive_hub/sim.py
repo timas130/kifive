@@ -17,7 +17,11 @@
   intervals, JPEG quality) and COMMANDs, sends 60 fps FRAMEs in ``track`` / ``preview`` mode with
   keypoints = projected joints + noise (+ self-occlusion and rare outliers), uploads preview JPEGs
   (a rendered stick figure) and, in ``calibrate`` mode, full-size JPEGs of a rendered ChArUco board
-  (:func:`kifive_hub.calibration.synth.render_board_view`).
+  (:func:`kifive_hub.calibration.synth.render_board_view`), one per hub-time slot (``X-KF-Slot``,
+  SPEC 9 step 2) once it has a hub-time estimate. Phones listed in ``SimConfig.ts_unknown`` report
+  the camera timestamp source ``UNKNOWN`` (sensor timestamps in the uptime base, which lags
+  elapsedRealtime by the time the phone slept): they convert them like the kifive app
+  (``FLAG_TS_CONVERTED``), or with ``ts_convert=False`` send them unconverted (SPEC 2.2).
 * :class:`BoardOperator`: what a person does during the calibration wizard. It follows the hub's
   wizard step (polled from ``/api/calibration``): ``intrinsics`` - a board close to each phone at
   varied positions / tilts (each phone gets its own virtual board so all phones collect views in
@@ -26,8 +30,9 @@
   ``floor`` - the board lying on the floor at the world origin.
 * :class:`Simulator` ties it together and provides the ground truth (calibration, poses).
 
-All simulated times use the hub's monotonic clock as "true time", so tests running hub and
-simulator in one process can compare the hub's output with the ground truth at the same instant.
+All simulated times use the hub clock (:func:`kifive_hub.clock.now_ns`) as "true time", so tests
+running hub and simulator in one process can compare the hub's output with the ground truth at the
+same instant.
 """
 
 from __future__ import annotations
@@ -36,7 +41,6 @@ import asyncio
 import json
 import logging
 import math
-import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -50,6 +54,7 @@ from . import protocol as P
 from . import quat as Q
 from . import skeleton as S
 from .calibration import synth as CS
+from .clock import now_ns, now_s
 from .calibration.geometry import make_T
 from .calibration.store import BoardConfig, Calibration, CameraCalib
 from .face import deform_face
@@ -528,8 +533,11 @@ class SimConfig:
     intrinsics_hold_s: float = 0.3
     room_poses: int = 30
     supersample: int = 1                 # board render supersampling (2 = slower, slightly sharper)
-    t0_ns: int | None = None             # actor time origin on the monotonic clock (None = now); lets
+    t0_ns: int | None = None             # actor time origin on the hub clock (None = now); lets
                                          # another process reconstruct the ground truth
+    ts_unknown: tuple[int, ...] = ()     # phones (indices) whose camera timestamp source is UNKNOWN
+    ts_convert: bool = True              # those phones convert to elapsedRealtime (the kifive app does)
+    sleep_s: float = 3 * 3600.0          # deep sleep since boot: uptime = elapsedRealtime - sleep
     actor: ActorConfig = field(default_factory=ActorConfig)
 
 
@@ -559,6 +567,9 @@ class SimPhone(PhoneClient):
         self.phase_ns = int(self.rng.uniform(0.0, 1e9 / 60.0))
         self.exposure_ns = int(cfg.exposure_ms * 1e6)
         self.skew_ns = int(cfg.rolling_skew_ms * 1e6)
+        self.ts_unknown = index in cfg.ts_unknown
+        self.ts_convert = bool(cfg.ts_convert)
+        self.sleep_ns = int(cfg.sleep_s * 1e9)
         net = NetSim(base_ms=cfg.latency_ms, jitter_ms=cfg.jitter_ms, spike_prob=cfg.spike_prob, spike_ms=cfg.spike_ms,
                      loss=cfg.loss, seed=int(self.rng.integers(1 << 31)))
         super().__init__(cam.device_id, cam.name, (cfg.hub_host, cfg.hub_port), clock_ns=self.phone_clock, net=net,
@@ -568,6 +579,7 @@ class SimPhone(PhoneClient):
         self.frames_skipped = 0
         self.upload_seq = 0
         self.uploads_dropped = 0
+        self.slot_uploads = 0
         self.focus_locked = True
         self.exposure_locked = True
         self.identify_until = 0.0
@@ -587,11 +599,22 @@ class SimPhone(PhoneClient):
 
     # ------------------------------------------------------------------ clock
     def phone_time(self, t_true_ns: int) -> int:
-        """Phone clock (elapsedRealtimeNanos) at true (hub monotonic) time ``t_true_ns``."""
+        """Phone clock (elapsedRealtimeNanos) at true (hub clock) time ``t_true_ns``."""
         return int(t_true_ns) + self.offset_ns + int((int(t_true_ns) - self.t_ref) * self.drift)
 
     def phone_clock(self) -> int:
-        return self.phone_time(time.monotonic_ns())
+        return self.phone_time(now_ns())
+
+    def capture_ts(self, t_true_ns: int) -> int:
+        """Capture timestamp as sent (FRAME, ``X-KF-Timestamp``): elapsedRealtime, or for an UNKNOWN
+        timestamp source the uptime base (elapsedRealtime - sleep) unless the phone converts it."""
+        t = self.phone_time(t_true_ns)
+        return t - self.sleep_ns if self.ts_unknown and not self.ts_convert else t
+
+    def ts_flags(self) -> int:
+        if not self.ts_unknown:
+            return P.FLAG_TS_REALTIME
+        return P.FLAG_TS_CONVERTED if self.ts_convert else 0
 
     def true_offset_ns(self, t_true_ns: int) -> float:
         """Phone minus hub clock at ``t_true_ns`` (what the hub's ClockModel should find)."""
@@ -645,7 +668,7 @@ class SimPhone(PhoneClient):
         if (w, h) != tuple(self.cam0.image_size):
             hint = [float(cam.K[0, 0]), float(cam.K[1, 1]), float(cam.K[0, 2]), float(cam.K[1, 2]), 0.0]
         return {"camera_id": "0", "physical_id": None, "width": w, "height": h, "fps": int(self.fps),
-                "timestamp_source": "REALTIME", "sensor_orientation": 90,
+                "timestamp_source": "UNKNOWN" if self.ts_unknown else "REALTIME", "sensor_orientation": 90,
                 "upright_rotation_deg": 90.0 if self.sim.cfg.portrait else 0.0,
                 "focus_locked": self.focus_locked, "focus_distance_diopters": 0.33,
                 "exposure_locked": self.exposure_locked, "exposure_ns": self.exposure_ns, "iso": 400,
@@ -656,7 +679,7 @@ class SimPhone(PhoneClient):
         return {"id": mid, "layout_id": layout_for_model(mid), "backend": "sim", "loaded": True}
 
     def stats_info(self) -> dict:
-        now = time.monotonic_ns()
+        now = now_ns()
         recent = [t for t in self._fps_times if now - t < 2e9]
         self._fps_times = recent
         fps = (len(recent) - 1) / ((recent[-1] - recent[0]) / 1e9) if len(recent) > 2 else 0.0
@@ -669,7 +692,7 @@ class SimPhone(PhoneClient):
     def on_command(self, cmd: dict) -> None:
         c = cmd.get("cmd")
         if c == "identify":
-            self.identify_until = time.monotonic() + 2.0
+            self.identify_until = now_s() + 2.0
             log.info("sim phone %s: identify", self.name)
         elif c in ("lock_focus", "unlock_focus"):
             self.focus_locked = c == "lock_focus"
@@ -691,7 +714,7 @@ class SimPhone(PhoneClient):
             if self.state not in ("track", "preview"):
                 await asyncio.sleep(0.05)
                 continue
-            now = time.monotonic_ns()
+            now = now_ns()
             ready_ns = self.exposure_ns + self.skew_ns           # readout complete
             t_start = self.next_frame_start(self._last_start + 1) if self._last_start else 0
             if not self._last_start or now - (t_start + ready_ns) > 100_000_000:
@@ -703,7 +726,7 @@ class SimPhone(PhoneClient):
                 t_start = t_next
             infer_ns = int(max(2.0, self.rng.normal(cfg.infer_ms, 0.8)) * 1e6)
             t_ready = t_start + self.exposure_ns + self.skew_ns + infer_ns
-            wait = (t_ready - time.monotonic_ns()) / 1e9
+            wait = (t_ready - now_ns()) / 1e9
             if wait > 0:
                 await asyncio.sleep(wait)
             self._last_start = t_start
@@ -780,16 +803,29 @@ class SimPhone(PhoneClient):
         else:
             bbox = (0.0, 0.0, 0.0, 0.0)
         person = len(body) >= 6
-        flags = P.FLAG_TS_REALTIME | (P.FLAG_PERSON if person else 0) | (P.FLAG_ROTATED_CROP if self.sim.cfg.portrait else 0)
+        flags = self.ts_flags() | (P.FLAG_PERSON if person else 0) | (P.FLAG_ROTATED_CROP if self.sim.cfg.portrait else 0)
         if not person:
             kp[:] = 0.0
         self.frame_seq = (self.frame_seq + 1) & 0xFFFFFFFF
-        return P.FramePacket(device_id=self.device_id, frame_seq=self.frame_seq, capture_ts_ns=self.phone_time(t_start),
+        return P.FramePacket(device_id=self.device_id, frame_seq=self.frame_seq, capture_ts_ns=self.capture_ts(t_start),
                              exposure_ns=self.exposure_ns, rolling_skew_ns=self.skew_ns, image_w=w, image_h=h,
                              layout_id=layout.id, infer_time_ms=float(infer_ms), person_score=0.93 if person else 0.0,
                              bbox=bbox, flags=flags, kpts=kp)
 
     # ------------------------------------------------------------------ uploads
+    def next_slot_frame(self, after_ns: int) -> tuple[int, int]:
+        """``(t_start, slot)``: the first frame starting at or after true time ``after_ns`` that is
+        the frame of a new hub-time slot (:meth:`~kifive_hub.net.phone.PhoneClient.calib_slot`).
+        Needs a hub-time estimate (a ping)."""
+        period = self.period_ns()
+        phone_period = 1e9 / max(self.fps, 1.0)
+        t = self.next_frame_start(after_ns)
+        while True:
+            k = self.calib_slot(self.phone_time(t) + self.exposure_ns // 2 + self.skew_ns // 2, phone_period)
+            if k is not None:
+                return t, k
+            t = self.next_frame_start(t + int(period / 2))
+
     async def _upload_loop(self) -> None:
         last = 0
         while True:
@@ -805,29 +841,38 @@ class SimPhone(PhoneClient):
             if kind is None:
                 await asyncio.sleep(0.05)
                 continue
-            now = time.monotonic_ns()
-            if kind != "snapshot" and now - last < interval_ms * 1e6:
-                await asyncio.sleep(min(0.05, (interval_ms * 1e6 - (now - last)) / 1e9))
-                continue
-            t_start = self.next_frame_start(max(now, last + int(interval_ms * 1e6)) if kind != "snapshot" else now)
-            wait = (t_start + self.exposure_ns + self.skew_ns - time.monotonic_ns()) / 1e9
+            now = now_ns()
+            slot = None
+            if kind == "calib" and self.hub_offset_ns() is not None:
+                # synchronised uploads: the frame of the next hub-time slot (SPEC 9 step 2)
+                t_start, slot = self.next_slot_frame(now)
+            else:
+                if kind != "snapshot" and now - last < interval_ms * 1e6:
+                    await asyncio.sleep(min(0.05, (interval_ms * 1e6 - (now - last)) / 1e9))
+                    continue
+                t_start = self.next_frame_start(max(now, last + int(interval_ms * 1e6)) if kind != "snapshot" else now)
+            wait = (t_start + self.exposure_ns + self.skew_ns - now_ns()) / 1e9
             if wait > 0:
                 await asyncio.sleep(wait)
             last = t_start
+            if slot is not None:
+                self.last_calib_slot = slot              # used or skipped, never queued
             if kind == "snapshot":
                 self._snapshot = False
             if self._upload_busy:
                 self.uploads_dropped += 1            # like a phone whose encoder is still busy
                 continue
             self._upload_busy = True
-            self.spawn(self._render_and_upload(kind, t_start), name=f"sim-{self.index}-upload")
+            self.spawn(self._render_and_upload(kind, t_start, slot), name=f"sim-{self.index}-upload")
 
-    async def _render_and_upload(self, kind: str, t_start: int) -> None:
+    async def _render_and_upload(self, kind: str, t_start: int, slot: int | None = None) -> None:
         try:
             loop = asyncio.get_running_loop()
             jpeg = await loop.run_in_executor(self.sim.executor, self.render_jpeg, kind, t_start)
             self.upload_seq += 1
-            await self.upload_jpeg(jpeg, kind, self.phone_time(t_start), self.exposure_ns, self.skew_ns, self.upload_seq)
+            if await self.upload_jpeg(jpeg, kind, self.capture_ts(t_start), self.exposure_ns, self.skew_ns,
+                                      self.upload_seq, slot=slot) and slot is not None:
+                self.slot_uploads += 1
         except Exception:
             log.exception("sim phone %s: upload failed", self.name)
         finally:
@@ -907,7 +952,7 @@ class SimPhone(PhoneClient):
         F = proj(X[FACE0:FACE0 + 68])
         for p in F[np.isfinite(F).all(axis=1)]:
             cv2.circle(img, tuple(np.round(p).astype(int)), 1, (200, 255, 200), -1)
-        if time.monotonic() < self.identify_until:
+        if now_s() < self.identify_until:
             cv2.rectangle(img, (0, 0), (W - 1, H - 1), (255, 255, 255), max(4, W // 40))
         cv2.putText(img, self.name, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (230, 230, 230), 1, cv2.LINE_AA)
         return img
@@ -924,7 +969,7 @@ class Simulator:
     def __init__(self, cfg: SimConfig | None = None, board: BoardConfig | None = None) -> None:
         self.cfg = cfg or SimConfig()
         c = self.cfg
-        self.t0_ns = int(c.t0_ns) if c.t0_ns is not None else time.monotonic_ns()
+        self.t0_ns = int(c.t0_ns) if c.t0_ns is not None else now_ns()
         self.board = board or BoardConfig()
         self.cams = make_sim_rig(c.phones, c.radius_m, c.height_m, image_size=(c.image_w, c.image_h), portrait=c.portrait,
                                  focal_px=c.focal_px, seed=c.seed)
@@ -986,9 +1031,9 @@ class Simulator:
     async def install_ground_truth(self, save: bool = True, timeout_s: float = 10.0) -> dict:
         """Send the ground-truth calibration to the hub (``POST /api/calibration/load``) once a CONFIG
         told the phones where the hub's HTTP server is."""
-        t_end = time.monotonic() + timeout_s
+        t_end = now_s() + timeout_s
         ph = self.phones[0]
-        while ph.http_base is None and time.monotonic() < t_end:
+        while ph.http_base is None and now_s() < t_end:
             await asyncio.sleep(0.1)
         if ph.http_base is None or ph._session is None:
             return {"ok": False, "error": "the hub has not configured the phones"}
@@ -1012,7 +1057,7 @@ class Simulator:
         """The operator follows the hub's wizard step (or a fixed step) while phones calibrate."""
         fixed = self.cfg.board_step
         while True:
-            t = self.actor_time(time.monotonic_ns())
+            t = self.actor_time(now_ns())
             if fixed != "follow":
                 self.operator.set_step("idle" if fixed == "none" else fixed, t)
                 await asyncio.sleep(0.5)
@@ -1020,7 +1065,7 @@ class Simulator:
             if any(p.state == "calibrate" for p in self.phones):
                 st = await self.phones[0].get_json("/api/calibration")
                 if isinstance(st, dict) and isinstance(st.get("step"), str):
-                    self.operator.set_step(st["step"], self.actor_time(time.monotonic_ns()))
+                    self.operator.set_step(st["step"], self.actor_time(now_ns()))
             else:
                 self.operator.set_step("idle", t)
             await asyncio.sleep(0.3)
@@ -1042,10 +1087,11 @@ class Simulator:
             await self.stop()
 
     def stats(self) -> dict:
-        now = time.monotonic_ns()
+        now = now_ns()
         return {ph.device_id: {"name": ph.name, "state": ph.state, "frames_sent": ph.frames_sent,
                                "frames_skipped": ph.frames_skipped, "dropped_net": ph.dropped_net, "pings": ph.pings,
                                "uploads_ok": ph.uploads_ok, "uploads_failed": ph.uploads_failed,
-                               "uploads_dropped": ph.uploads_dropped, "offset_ms": ph.true_offset_ns(now) / 1e6,
+                               "uploads_dropped": ph.uploads_dropped, "slot_uploads": ph.slot_uploads,
+                               "offset_ms": ph.true_offset_ns(now) / 1e6,
                                "drift_ppm": ph.drift * 1e6} for ph in self.phones}
 

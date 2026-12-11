@@ -25,17 +25,24 @@
 ``GET /models/index.json``             model catalogue of the models present (SPEC 5.2)
 ``GET /models/{model_id}/{file}``      ``pose.onnx``, ``det.onnx``, ``meta.json``
 =====================================  =========================================================
+
+The API has no authentication (a trusted LAN), but a web page in the operator's browser must not
+drive it: every request that changes state (all ``POST`` and the ``/ws`` upgrade) is refused with
+403 when it carries an ``Origin`` other than the hub's own (browsers always send one; phones and
+scripts send none), and ``POST /api/command`` / ``/api/calibration/*`` bodies must be
+``application/json`` (415), which a cross-site "simple" request cannot send. Dashboard commands
+run as hub tasks: closing the dashboard does not cancel a running calibration step.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import WSMsgType, web
+from yarl import URL
 
 from .. import models as M
 from ..config import config_to_dict
@@ -43,7 +50,7 @@ from ..config import config_to_dict
 if TYPE_CHECKING:  # pragma: no cover
     from ..app import HubApp
 
-__all__ = ["WEB_DIR", "create_app", "start_http"]
+__all__ = ["WEB_DIR", "create_app", "same_origin", "start_http"]
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +58,8 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 HUB_KEY: web.AppKey = web.AppKey("hub", object)
 
 _NO_STORE = {"Cache-Control": "no-store"}
+#: Seconds in-flight requests (model downloads, captures) get when the hub stops.
+SHUTDOWN_TIMEOUT_S = 2.0
 
 
 def _hub(request: web.Request) -> HubApp:
@@ -60,6 +69,32 @@ def _hub(request: web.Request) -> HubApp:
 def _json(data: Any, status: int = 200) -> web.Response:
     return web.Response(text=json.dumps(data, separators=(",", ":")), status=status,
                         content_type="application/json", headers=_NO_STORE)
+
+
+def same_origin(request: web.Request) -> bool:
+    """``True`` without an ``Origin`` header (phones, scripts) or when it names this server."""
+    origin = request.headers.get("Origin")
+    if origin is None:
+        return True
+    try:
+        o = URL(origin)
+        here = request.url
+        return (o.scheme in ("http", "https") and (o.host or "").lower() == (here.host or "").lower()
+                and o.port == here.port)
+    except ValueError:
+        return False
+
+
+@web.middleware
+async def guard_state_changes(request: web.Request, handler: Any) -> web.StreamResponse:
+    """Cross-site protection (see module docstring)."""
+    if request.method == "POST" or request.path == "/ws":
+        if not same_origin(request):
+            raise web.HTTPForbidden(text="cross-origin request refused")
+        if request.method == "POST" and request.path.startswith(("/api/command", "/api/calibration/")) \
+                and request.can_read_body and request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(text="the body must be application/json")
+    return await handler(request)
 
 
 async def _body_json(request: web.Request) -> dict:
@@ -94,7 +129,6 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
     ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=1 << 20)
     await ws.prepare(request)
     hub.ws_clients.add(ws)
-    pending: set[asyncio.Task] = set()
 
     async def run_command(data: dict) -> None:
         res = await hub.command(data)
@@ -120,17 +154,15 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 if not isinstance(data, dict):
                     continue
                 if data.get("type", "command") == "command":
-                    t = asyncio.create_task(run_command(data))      # long commands must not block this reader
-                    pending.add(t)
-                    t.add_done_callback(pending.discard)
+                    # a hub task: long commands must not block this reader, and a wizard compute
+                    # step finishes (and is applied) even if this dashboard disconnects meanwhile
+                    hub.spawn(run_command(data), name="kf-ws-command")
                 elif data.get("type") == "ping":
                     await ws.send_str(json.dumps({"type": "pong", "id": data.get("id")}))
             elif msg.type == WSMsgType.ERROR:
                 log.debug("websocket error: %s", ws.exception())
     finally:
         hub.ws_clients.discard(ws)
-        for t in pending:
-            t.cancel()
     return ws
 
 
@@ -223,7 +255,8 @@ async def model_file(request: web.Request) -> web.StreamResponse:
 # ---------------------------------------------------------------------------------- app
 def create_app(hub: HubApp) -> web.Application:
     """The aiohttp application serving ``hub``."""
-    app = web.Application(client_max_size=int(hub.cfg.web.upload_max_mb * (1 << 20)))
+    app = web.Application(client_max_size=int(hub.cfg.web.upload_max_mb * (1 << 20)),
+                          middlewares=[guard_state_changes])
     app[HUB_KEY] = hub
     r = app.router
     r.add_get("/", index)
@@ -250,7 +283,8 @@ def create_app(hub: HubApp) -> web.Application:
 
 async def start_http(hub: HubApp, host: str, port: int) -> tuple[web.AppRunner, int]:
     """Start the server; returns the runner (``await runner.cleanup()`` to stop) and the bound port."""
-    runner = web.AppRunner(create_app(hub), access_log=None, handle_signals=False)
+    runner = web.AppRunner(create_app(hub), access_log=None, handle_signals=False,
+                           shutdown_timeout=SHUTDOWN_TIMEOUT_S)
     await runner.setup()
     site = web.TCPSite(runner, host, int(port), reuse_address=True)
     await site.start()
