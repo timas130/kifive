@@ -183,6 +183,26 @@ function syncTable(tbody, rows, emptyHtml) {
 // ------------------------------------------------------------------------------- phones
 function pill(text, cls = "") { return `<span class="pill ${cls}">${esc(text)}</span>`; }
 
+// Tooltip of a phone's timing line (p.timing): everything its STATUS reports about where the time
+// goes (newer apps; older apps report only infer_ms / det_ms).
+function timingTitle(p) {
+  const t = p.timings_ms || {}, iv = p.phone_interval_ms || {}, m = p.model || {};
+  const ms = (v) => (v == null ? null : `${fmt(v, v < 10 ? 1 : 0)} ms`);
+  const det = t.det_ms ? `${ms(t.det_ms)}${t.det_run_ms != null ? ` (input ${ms(t.det_input_ms) || "-"}, run ${ms(t.det_run_ms)})` : ""}` +
+    `${p.det_per_s != null ? `, ${fmt(p.det_per_s, 1)} runs/s` : ""}${t.pose_ms != null ? ", own thread" : ""}` : null;
+  const rows = [
+    ["frame (processing thread)", ms(t.frame_ms)], ["copy", ms(t.copy_ms)], ["crop", ms(t.sample_ms)],
+    ["pose model", ms(t.pose_ms)], ["decode", ms(t.decode_ms)], ["person detector", det],
+    ["processed / camera", p.camera_fps != null ? `${fmt(p.phone_fps, 1)} / ${fmt(p.camera_fps, 1)} fps` : null],
+    ["frame gaps p50 / p90 / max", iv.max != null ? `${fmt(iv.p50, 0)} / ${fmt(iv.p90, 0)} / ${fmt(iv.max, 0)} ms` : null],
+    ["thermal headroom", p.thermal_headroom != null ? fmt(p.thermal_headroom, 2) : null],
+    ["sustained performance", p.sustained_perf != null ? (p.sustained_perf ? "on" : "off") : null],
+    ["debuggable build", p.debuggable ? "yes" : null],
+    ["model", m.detail || null],
+  ];
+  return rows.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join("\n");
+}
+
 function phoneRow(p) {
   const state = p.state || "?";
   const want = p.desired_mode;
@@ -200,19 +220,20 @@ function phoneRow(p) {
   const running = m.id ? `${esc(m.id)} <span class="muted">${esc(m.backend || "")}${m.precision && m.precision !== "fp32" ? " " + esc(m.precision) : ""}${m.loaded === false ? " not loaded" : ""}</span>` : "-";
   const model = `<select class="pm" data-pm title="Model of this phone (overrides the model of all phones; kept in dashboard.json)">` +
     modelOptions(models ? models.choices : [], p.model_override || "", ["", `all phones (${models ? models.model_id : "?"})`]) +
-    `</select><div class="small">running: ${running}</div>`;
+    `</select><div class="small"${m.detail ? ` title="${esc(m.detail)}"` : ""}>running: ${running}</div>`;
   const age = p.last_frame_age_ms == null ? "-" : p.last_frame_age_ms > 10000 ? ">10 s" : fmt(p.last_frame_age_ms, 0, " ms");
   const cam = p.camera || {};
   const id = esc(p.device_id);
   const size = p.image_size ? p.image_size.map((v) => fmt(v, 0)).join("x") : "";
   const rot = cam.upright_rotation_deg ? ` &#8635;${fmt(cam.upright_rotation_deg, 0, "&deg;")}` : "";
   const warns = (p.warnings || []).map((w) => `<div class="pw ${esc(w.level)}">${esc(w.text)}</div>`).join("");
+  const timing = p.timing ? `<div class="small muted pt" title="${esc(timingTitle(p))}">${esc(p.timing)}</div>` : "";
   const focus = cam.focus_locked, expo = cam.exposure_locked;
   return {
     key: p.device_id, cls: p.online ? "" : "offline",
     cells: [
       [`<b>${esc(p.name)}</b> <span class="muted mono small">${id.slice(-6)}</span><br>
-        <span class="muted small">${esc(p.device_model || "")} ${size}${rot}${p.addr ? " - " + esc(p.addr) : ""}</span>${warns}`, ""],
+        <span class="muted small">${esc(p.device_model || "")} ${size}${rot}${p.addr ? " - " + esc(p.addr) : ""}</span>${timing}${warns}`, ""],
       [`${pill(p.online ? state : "offline", stateCls)}${want && want !== state && p.online ? ` <span class="muted small">&rarr; ${esc(want)}</span>` : ""}`, ""],
       [fmt(p.fps, 1), "num"],
       [fmt(p.infer_ms, 1), "num"],

@@ -27,6 +27,9 @@ The technical contract behind every step is `docs/SPEC.md`.
 * **3 phones minimum, 4 or more is better.** With 3 phones a joint that one phone cannot see
   (occluded by the body) is triangulated from the remaining two, and left/right mix-ups can only be
   repaired with 3 or more phones seeing the person. Every extra phone makes the pose steadier.
+  **2 phones work** for a first test: a joint that one of them loses (occlusion, a late frame) is
+  carried on the other phone's view for at most 0.5 s with its depth frozen, then its bones turn
+  gray in the dashboard. Place 2 phones 60 to 120 degrees apart (see *Mounts*).
 * **Snapdragon SoC, Android 12 or newer.** The keypoint model runs on the Hexagon NPU through
   Qualcomm's QNN backend:
 
@@ -55,6 +58,9 @@ The technical contract behind every step is `docs/SPEC.md`.
   2.0 to 2.4 m)** and **angled down** so that the actor's whole body, from the feet to above the
   raised hands, is in view everywhere in the capture area. The simulator uses 3 m and 2.3 m, aimed
   at 1 m above the centre.
+* **2 phones: 60 to 120 degrees apart** around the actor (90 degrees is best), not side by side.
+  Two phones only about 30 degrees (1 m) apart see the actor from almost the same direction and
+  measure depth poorly.
 * Portrait orientation fits a standing person better (more pixels along the body); landscape covers
   a wider area. The app detects the orientation from gravity (`upright rotation`), so either works.
 * Use the main (1x) back camera. Do not zoom.
@@ -67,6 +73,9 @@ The technical contract behind every step is `docs/SPEC.md`.
   motion blur (it raises the ISO instead), so a dim room gives noisy images. Cheap LED or
   fluorescent lights flicker at 100/120 Hz and can show as bands at short exposures; prefer
   flicker-free LED panels or diffuse daylight.
+* Check the **ISO** on every phone once the exposure has locked: the phone's status panel shows it
+  (`exp locked 4.00ms ISO800`). An ISO of several thousand means too little light: noisy images
+  give less confident, jittery keypoints. Add light until it drops.
 * No direct sunlight on the phones (heat) and no strong back light behind the actor.
 * Plain clothes that contrast with the background work best; avoid very loose clothing.
 
@@ -74,13 +83,18 @@ The technical contract behind every step is `docs/SPEC.md`.
 
 * Keep every phone **on a charger** during a session (long USB cables or a power strip near each
   mount); running the camera and the NPU at 60 fps drains the battery quickly.
+* Keep **battery saver off** on every phone: with it Android throttles the CPU, GPU and NPU, and
+  the phone processes fewer frames, irregularly. A nearly empty battery often turns it on by itself.
+  The app warns *"battery saver is on: ..."* and *"battery N% and not charging: plug in ..."* (at
+  15 % or less); the dashboard's Phones table shows the same warnings under the phone's name.
 * Phones get hot. The app shows the Android thermal status (`thermal ...` in its status panel; the
   dashboard's *Thermal* column turns amber at `moderate` and red from `severe`). From `moderate` on
   the app runs the person detector less often on an empty scene and the model at most ~15 fps
   outside Track mode, and shows *"phone is hot (...): detector and preview keypoints slowed
-  down; use Screen off, a fan or 30 fps"*. Then: tap **Screen off** in the app (black screen,
-  minimum backlight), put a small fan on the phone, remove the case, keep it out of the sun, or
-  run at 30 fps (section 9.4).
+  down; use Screen off, a fan or 30 fps"*. The dashboard also warns *"thermal headroom ..."* when
+  a phone is about to throttle. Then: tap **Screen off** in the app (black screen, minimum
+  backlight), put a small fan on the phone, remove the case, keep it out of the sun, or run at
+  30 fps (section 9.4).
 
 ### Network hardware
 
@@ -328,6 +342,12 @@ cd C:\kifive\android
 (Point Gradle at the SDK with `ANDROID_HOME` or a `local.properties` file containing
 `sdk.dir=...`.) The APK is `app\build\outputs\apk\debug\app-debug.apk` (about 130 MB, arm64).
 
+This APK is **not debuggable** (it is *profileable*, for Perfetto and simpleperf): Android runs
+the code of debuggable apps several times slower, which costs a phone much of its frame rate. To
+attach a debugger or use `adb shell run-as`, build a debuggable APK with
+`.\gradlew.bat -Pkifive.debuggable=true :app:assembleDebug`; the phone then warns *"debuggable
+build: ..."*. Do not capture with such a build.
+
 On the Windows command line `gradlew.bat` also needs `JAVA_HOME` (Android Studio's bundled JBR
 works), and `adb` is in the SDK's `platform-tools` folder, which is not on `PATH`. In PowerShell,
 with Android Studio's default locations:
@@ -388,8 +408,9 @@ the dashboard's model choice, section 4); the phone follows. The app's Settings 
 | Model > Backend | Auto | Auto = NPU (QNN HTP) with CPU fallback; *QNN HTP* (no fallback, shows the error); *CPU* |
 | Model > Quantized (a16w8) variant | Auto (when the NPU needs it) | *Always* / *Never* |
 | Model > Performance mode (HTP) | sustained_high_performance | *balanced* runs cooler |
-| Model > Detector interval (frames) | 30 | how often the person detector re-checks the tracked box |
+| Model > Detector interval (frames) | 30 | how often the person detector re-checks the tracked box (it runs on its own thread and never delays a frame) |
 | Model > Run the model outside track mode | on | keypoints in the hub's Preview mode and on the phone's own preview |
+| Model > Sustained performance mode | off | only shown where the phone supports it: steady but lower clocks |
 
 ### 5.5 The model on the phone
 
@@ -399,9 +420,40 @@ NPU, which can take tens of seconds ("creating session"); the compiled model is 
 starts are fast. The status panel then shows `model rtmw-m-256 [qnn-htp]`. `[cpu]` with a line
 *"CPU fallback: ..."* means the NPU could not be used (section 12).
 
+### 5.6 Check the phone's speed
+
+In Track mode each phone should process every camera frame at a steady rate. The status panel
+shows two timing lines (medians over the last ~2 s), for example:
+
+```
+fps 59.8 (cam 60.0)  frame 9.1: copy 0.4 crop 1.2 pose 4.5 dec 0.6  drop 3
+interval p50 17 p90 17 max 33  det 41 (input 3.1 run 37) 2.0/s
+```
+
+* `fps` = frames the phone processes per second, `cam` = frames the camera delivers. Both should be
+  close to the configured rate (60, or 30).
+* `frame` = processing time per frame (ms), made of `copy` (camera image into memory), `crop` (the
+  model input), `pose` (the keypoint model; a few ms on the NPU) and `dec` (keypoint decoding). It
+  must stay below the frame period (16.7 ms at 60 fps); otherwise camera frames are skipped
+  (`drop` counts them) and `fps` falls below `cam`.
+* `interval` = capture time between processed frames (p50 / p90 / max, ms). The line turns orange
+  when the max exceeds 100 ms. A max of about two frame periods is normal (one skipped frame);
+  gaps of several hundred ms make the pose flicker with 2 phones.
+* `det` = the person detector's time per run (`input` = its image preparation, `run` = the
+  model) and runs per second. It runs on the CPU on its own thread, so even a long `det` does not
+  delay frames.
+
+Large `copy` / `crop` / `dec` times mean slow CPU code: a debuggable build (the panel warns
+*"debuggable build: ..."*, section 5.1), battery saver, or a hot phone. A large `pose` with
+`[qnn-htp]` means a slow NPU path: try *Performance mode (HTP)* = *burst*. The phone also sends
+these numbers to the hub: the dashboard's Phones table shows a short timing line under each
+phone's name (e.g. `pose 4 ms · crop 1 ms · det 45 ms async · 59/60 fps`; hover over it for all
+numbers) and warnings for these problems (section 12). `android/README.md` explains the numbers in
+more detail.
+
 ## 6. Mount and connect the phones
 
-1. Mount the phones as in section 1 and plug in the chargers.
+1. Mount the phones as in section 1, plug in the chargers and turn battery saver off.
 2. Start the hub (`kifive-hub run`) and the app on every phone; check that all phones are listed
    and online in the dashboard.
 3. Click **Preview** in the dashboard header: the *Camera previews* card shows each phone's image
@@ -616,9 +668,13 @@ The dashboard header sets the mode of all phones:
 
 * **Delay** (Engine card): the hub waits a short time before fusing so that every phone's frame for
   that moment has arrived. *adaptive* (default) sets it to the slowest contributing phone's p90
-  latency + one frame interval + 5 ms, within 15-150 ms (the Engine card shows the current value).
-  Untick *adaptive* to set a fixed delay with the slider: lower = less latency but more phones fall
-  back to holding their last frame (jitter); higher = smoother.
+  latency + p90 frame interval + 5 ms, within 15-250 ms (the Engine card shows the current value).
+  When the phones need more than 250 ms, the Engine card warns *"output delay at its maximum
+  ..."* and the slow phone's row shows *"needs a N ms output delay ... but the delay is limited to
+  250 ms"*: its late frames are held or bridged from the other phones. Fix the phone (sections 5.6
+  and 12) rather than raising the limit (`delay_max_ms` in `[engine]` of `hub.toml`), which adds
+  latency. Untick *adaptive* to set a fixed delay with the slider (up to 400 ms): lower = less
+  latency but more phones fall back to holding their last frame (jitter); higher = smoother.
 * **Filter strength** (x0.25 ... x4, default x1): higher is smoother with more lag, lower is more
   responsive with more jitter.
 
@@ -646,6 +702,32 @@ congested network (more latency, less load). After changing the resolution, cali
 
   Stop a running hub (or disable its Live Link output) while replaying into Unreal, otherwise
   both stream to the same subject.
+
+### 9.6 Diagnosing a take
+
+`hub\tools\replay_benchmark.py` replays a recording much faster than real time and measures what
+the dashboard shows: how often body bones turn gray (% of poses with all body bones observed,
+observed -> gray transitions, short flickers), the jitter while the actor stands still, the
+output delay, and how each phone was sampled (`interp` / `hold` / `none`). In the activated venv,
+from the repository folder:
+
+```powershell
+$take = "$env:USERPROFILE\.kifive\recordings\take1.kfrec"
+python hub\tools\replay_benchmark.py $take --defaults
+python hub\tools\replay_benchmark.py $take --defaults --set delay_max_ms=150   # try a setting
+python hub\tools\replay_benchmark.py $take --json                              # all metrics
+```
+
+Without `--defaults` it uses the `[engine]` settings stored in the recording, so a take recorded
+by an older hub keeps that hub's settings (e.g. its 150 ms delay limit); `--defaults` uses this
+hub version's defaults. `--set KEY=VALUE` changes one `[engine]` setting of `hub.toml`
+(repeatable). Several files can be compared in one run.
+
+**Sending a recording for diagnosis.** Record a take that shows the problem (click **Record**, or
+start the hub with `kifive-hub run --record`) and send the `.kfrec` file from
+`<data dir>\recordings\`. It holds the phones' keypoints and timing (FRAME packets, clock sync,
+HELLO/STATUS with the phone names, models, timings and battery state), the calibration and the
+dashboard settings; no camera images (preview and calibration JPEGs are not recorded).
 
 ## 10. Unreal Engine
 
@@ -826,6 +908,8 @@ Set it up:
 | *not calibrated* / *needs calibration (resolution changed)* | Calibrate the phone (section 8), or set the resolution back. |
 | **Jitter** | Check the calibration RMS (8.5) and that no phone moved; lock focus and exposure; more light (shorter exposures); add phones or raise them so the body is not occluded; raise *Filter strength*; check the phones' *Loss* and latency in the Phones table (Wi-Fi quality); in Unreal try *Use Hub Timestamps*. |
 | **Latency too high** | The delay follows the slowest contributing phone (Engine card shows it): find the phone with the highest latency p90 in the Phones table (Wi-Fi signal, heat). Use 5/6 GHz, the PC on Ethernet, 60 fps. A fixed lower delay trades latency for jitter. In Unreal use *Evaluation Mode = Latest* (10.7). |
+| **Pose flickers gray** (bones turn gray and back) / Engine card: *"output delay at its maximum ..."* | Phones deliver frames late or irregularly. Read the warnings under each phone in the Phones table: *"irregular frames ..."*, *"processes only ..."*, *"needs a N ms output delay ... but the delay is limited to 250 ms ..."*, *"debuggable APK ..."*, *"battery saver is on ..."*, *"battery N % and not charging ..."*, *"thermal headroom ..."*, *"NPU slower than expected ..."*, and fix that phone (*Phone slow*, next row). With 2 phones a joint that one phone loses for more than 0.5 s turns gray: place them 60-120 degrees apart (section 1), or add a third phone. To measure a take before and after a change, record it and run `hub\tools\replay_benchmark.py` (9.6). |
+| **Phone slow** (dashboard *"processes only ..."* / *"irregular frames ..."*, orange `interval` line on the phone) | Read the phone's timing lines (5.6). Large `copy` / `crop` / `dec`: a debuggable build (*"debuggable build ..."* on the phone, *"debuggable APK ..."* in the dashboard: install the normal `app-debug.apk`, 5.1), battery saver or a low battery (charge, battery saver off), or heat (*Phone hot* below). Large `pose` with `[qnn-htp]` (*"NPU slower than expected ..."*): *Performance mode (HTP)* = *burst*; `[cpu]`: the model is not on the NPU (*Model on the CPU* below). Dashboard *"irregular frames ... frames are lost or late on the network"*: the phone itself is regular, check the Wi-Fi (*Loss* column). Gaps of 300-400 ms about every 2 s with an app from before the person detector got its own thread: install the current app. 30 fps (9.4) halves the load. |
 | Skeleton wrong or flipping left/right | A phone sees the person mirrored or badly: check its preview keypoints; recalibrate if a phone moved; the hub repairs left/right swaps only with 3+ phones seeing the person. |
 | Avatar floats above / sinks into the floor | Floor step (8.3) missing or done with the board upside down; in Unreal, *Pelvis Scale Override* on the retarget asset. |
 | **Phone hot** (amber/red *Thermal* in the dashboard, "phone is hot" on the phone) | Screen off, a fan, no direct sun, no case, *Performance mode (HTP)* = balanced, or 30 fps (9.4). |

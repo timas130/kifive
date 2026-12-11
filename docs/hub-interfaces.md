@@ -174,14 +174,27 @@ class ClockModel:
     def reset(self) -> None: ...
     def stats(self) -> dict: ...
 
-# buffer.py: FrameBuffer, DelayController(min_ms, max_ms, margin_ms, initial_ms, rise_tau_s, fall_tau_s,
-#            percentile, max_rise_rate=0.5), SyncBuffers(..., stale_ns=2 s, max_future_ns=100 ms,
-#            max_latency_ns=1 s): push() -> bool (False = bad_time), update_delay(now_ns, device_ids),
-#            delay_need_ns(device_id), is_fresh(), sample(), reset_device(), stats()
+# buffer.py: FrameBuffer (interval_stats() -> (median, p90, max) ns of the last 120 capture intervals,
+#            interval_summary() -> {p50, p90, max, long} ms | None, fps = 1 / median, interval_hi_ns),
+#            SampleRules (interpolation gap / hold limits from median and p90 interval, hold conf decay;
+#            SPEC 7.2), SampleInfo(mode, t0_ns, t1_ns, image_size, conf_factor, stale),
+#            DelayController(min_ms=15, max_ms=250, margin_ms, initial_ms, rise_tau_s, fall_tau_s,
+#            percentile, max_rise_rate=0.5) with need_ns (unclamped need + margin), adaptive, limited,
+#            SyncBuffers(..., rules=None, stale_ns=2 s, max_future_ns=100 ms, max_latency_ns=1 s,
+#            interval_percentile=90): push() -> bool (False = bad_time), update_delay(now_ns, device_ids),
+#            delay_need_ns(device_id) (p90 latency + p90 interval), is_fresh(), sample(), reset_device(), stats()
+
+# triangulation.py: Triangulator(cameras, layout, cfg)(kpts_px, active) -> TriangulationResult (points, valid,
+#            conf, views, used, ..., xn = undistorted normalised inputs); SingleViewContinuation(tri,
+#            max_ms=500, conf_factor=0.3, max_dist_m=0.5, min_depth_m=0.2): reset(), set_reference(t_ns,
+#            points, mask), usable(t_ns) -> (K,) bool, apply(t_ns, res) -> (K,) bool continued (SPEC 7.3)
 
 # engine.py
 @dataclass
-class EngineConfig: ...   # flat, all tunables from SPEC section 7 (= hub.toml [engine]); from_dict() ignores unknown keys
+class EngineConfig: ...   # flat, all tunables from SPEC section 7 (= hub.toml [engine]); from_dict() ignores unknown keys;
+                          # sample_rules() -> SampleRules, triangulation_config()
+def drop_stale_views(kp, active, stale, min_conf, single_ok=None) -> np.ndarray: ...
+    # SPEC 7.3: zero the conf of stale views (C, K) where >= 2 fresh views, or 1 + continuation; returns the drop mask
 @dataclass
 class PoseResult:
     timestamp_ns: int             # T (hub clock)
@@ -198,9 +211,10 @@ class PoseResult:
     layout_id: int = 1
     delay_ns: int = 0
     valid: np.ndarray | None = None          # (K,) bool
-    bone_observed: np.ndarray | None = None  # (B,) bool
+    bone_observed: np.ndarray | None = None  # (B,) bool, debounced (observed_debounce_ms, SPEC 7.6)
     root_scale: float = 1.0
     compute_ms: float = 0.0
+    single_view: np.ndarray | None = None    # (K,) bool: continued from one view this tick (SPEC 7.3)
     curve_values: list[float]     # property, CURVE_NAMES order
     def to_json(self, include_joints: bool = True) -> dict: ...
 class FusionEngine:
@@ -218,11 +232,12 @@ class FusionEngine:
     def sample_keypoints(self, device_id: str, t_hub_ns: int): ...  # interpolated 2D keypoints (calibration collectors)
     def device_stats(self, now_ns: int | None = None) -> dict[str, dict]: ...
         # per phone: frames, wrong_layout, layout_id, layout_ok, bad_time, bad_time_recent, uncalibrated,
-        # in_calibration, image_size, image_size_ok, latency_p90_ms, delay_need_ms, fps, age_ms, contributing
+        # in_calibration, image_size, image_size_ok, latency_p90_ms, delay_need_ms, delay_limited, fps,
+        # interval_ms {p50, p90, max, long} | None, irregular, age_ms, contributing
     def capture_proportions(self) -> None: ...
     def reset_face_neutral(self) -> None: ...
     def reset(self) -> None: ...
-    def stats(self) -> dict: ...
+    def stats(self) -> dict: ...   # incl. delay_ms, delay_target_ms, delay_need_ms, delay_max_ms, delay_limited
     @property
     def delay_ns(self) -> int: ...
 # Use the setters above; do not touch engine.filter / engine.buffers / engine.solver from outside.
@@ -323,8 +338,11 @@ last HELLO/STATUS, `ClockModel`, counters and the desired CONFIG.
   (per-phone errors isolated), `send_command(device_id, cmd)`, `forget(device_id)`. on_event kinds:
   new, online, offline, info, clock_reset (the app then calls `engine.reset_device`). stats() adds
   tap_errors, socket_errors, reopens. `Phone`: `pong_log`, `upright_deg()`, `model_layout_id()`,
-  `model_status()` (STATUS `model`: id, layout_id, backend, loaded, precision, error, typed or None),
-  `camera_size()`, `intrinsics_hint()`, `distortion_hint()`, to_json() adds `ts_converted`.
+  `model_status()` (STATUS `model`: id, layout_id, backend, loaded, precision, error, detail, typed or
+  None), `camera_size()`, `intrinsics_hint()`, `distortion_hint()`, to_json() adds `ts_converted` and
+  the optional STATUS `stats` keys (None when not reported): `power_save`, `sustained_perf`,
+  `debuggable`, `thermal_headroom`, `camera_fps`, `timings_ms` (frame_ms, copy_ms, sample_ms, pose_ms,
+  decode_ms, det_ms, det_input_ms, det_run_ms), `det_per_s`, `phone_interval_ms` {p50, p90, max}.
   `BeaconSender`, `beacon_payload()`, `parse_beacon()`.
 * `net/phone.py` `PhoneClient` (Python reference phone): `note_ping(t_hub_send_ns, t_phone_recv_ns)`,
   `hub_offset_ns()`, `hub_estimate(t_phone_ns)`, `calib_interval_ns()`,
@@ -340,7 +358,12 @@ last HELLO/STATUS, `ClockModel`, counters and the desired CONFIG.
   `phone_value(device_id, key, *, warn=True)` (a phone's CONFIG value: its override, else `[phones]`),
   `calibration_files() -> list[dict]` (`saved_calibrations`, reads files: call off the loop),
   `models_state() -> dict` (state `models`), `model_warnings() -> list[dict]`;
-  `MODEL_SCAN_INTERVAL_S = 5.0` (model store re-read).
+  `MODEL_SCAN_INTERVAL_S = 5.0` (model store re-read);
+  `phone_perf_warnings(d, fs, delay_max_ms) -> list[dict]` (a phone's dashboard row and its
+  `device_stats()` -> `{"level", "text", "cause"}`, causes debuggable, battery, thermal, npu, fps,
+  irregular, delay; thresholds `LOW_FPS`, `CAMERA_FPS_FRACTION`, `LOW_BATTERY_PCT`,
+  `MAX_GAP_PERIODS`, `NPU_POSE_MS`, `THERMAL_HEADROOM_WARN`), `phone_timing_summary(d) -> str | None`
+  (the row's `timing` line).
   `Metronome(period_ns, callback, *, spin_ns=1_000_000)` with `start(loop)` / `stop()`;
   `set_timer_resolution(fine) -> bool` (Windows `timeBeginPeriod(1)` / `timeEndPeriod(1)`).
 * `recorder.py`: `RecordingWriter(path, header, calibration)` (`.error`), `RecordingReader`,

@@ -41,6 +41,15 @@ from kifive_hub.config import HubConfig
 from kifive_hub.recorder import RecordingReader, replay
 from kifive_hub.sim import SimConfig, Simulator
 
+from synth_helpers import PERF_SCALE
+
+#: Median end-to-end latency (mid-exposure -> KFLL received) on the development machine: the
+#: adaptive delay (the phones' p90 latency + p90 frame interval + 5 ms, about 55 ms with the
+#: simulated phones) plus the step and the send. The phones' latency includes this machine's
+#: scheduling delays, so the budget scales with ``PERF_SCALE`` (doubled on CI, where up to 113 ms
+#: were seen); a delay stuck at its 250 ms maximum fails either way.
+LATENCY_BUDGET_MS = 100.0 * PERF_SCALE
+
 BODY = [S.BONE_INDEX[b] for b in S.BONES
         if not any(x in b for x in ("thumb", "index", "middle", "ring", "pinky", "root", "ball", "metacarpal"))]
 FINGERS = [S.BONE_INDEX[b] for b in S.BONES if any(x in b for x in ("thumb_0", "index_0", "middle_0", "ring_0", "pinky_0"))]
@@ -222,7 +231,7 @@ async def test_tracking_end_to_end_with_simulated_phones(tmp_path: Path) -> None
               f"{clock_err[p['device_id']] / 1e6:+.3f} ms, drift {p['clock']['drift_ppm']:.1f} ppm")
     assert errs.mean() < 0.03 and np.quantile(errs, 0.95) < 0.06
     assert ferrs.mean() < 0.05
-    assert np.median(lat) < 100.0
+    assert np.median(lat) < LATENCY_BUDGET_MS
     assert eng["tick_hz"] > 55 and eng["step_ms_p50"] < 10.0
 
     # ---- phones and clocks

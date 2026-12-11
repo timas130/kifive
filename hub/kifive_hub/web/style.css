@@ -124,6 +124,7 @@ button.tiny.on { border-color: #2d6a4a; color: var(--ok); }
 .cov i.c1 { background: #2d6a4a; } .cov i.c2 { background: #3ccf7a; }
 .hint { color: var(--warn); font-size: 11px; white-space: normal; }
 .pw { font-size: 11px; white-space: normal; max-width: 380px; }
+.pt { white-space: normal; max-width: 380px; cursor: help; }
 .pw.info { color: var(--accent); }
 #model-warnings .pw, #engine-warnings .pw { max-width: none; margin: 2px 0; }
 #model-row .lbl { width: auto; }

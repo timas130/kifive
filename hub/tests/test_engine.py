@@ -4,7 +4,6 @@ different frame phases, rolling shutter, packet quantisation, network latency th
 from __future__ import annotations
 
 import math
-import os
 import time
 
 import numpy as np
@@ -23,9 +22,9 @@ import synth_helpers as H
 B = S.BONE_INDEX
 FRAME_NS = 16_666_667
 #: SPEC: one engine step for 3 cameras x 133 keypoints within 4 ms on the development machine. On
-#: shared CI runners (other CPUs, Windows / macOS builds of Python, noisy neighbours; GitHub Actions
-#: sets CI) the budget is doubled: still well below what a real slowdown of the step costs.
-STEP_BUDGET_MS = 4.0 * float(os.environ.get("KIFIVE_PERF_SCALE") or (2.0 if os.environ.get("CI") else 1.0))
+#: shared CI runners the budget is doubled (``H.PERF_SCALE``): still well below what a real slowdown
+#: of the step costs.
+STEP_BUDGET_MS = 4.0 * H.PERF_SCALE
 
 
 class SimPhone:

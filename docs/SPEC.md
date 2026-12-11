@@ -37,6 +37,9 @@ hub/                Python >= 3.11 package kifive_hub (pip install -e hub[dev]; 
                     `hub[qnn]` adds onnxruntime-qnn for `kifive-hub models quantize --htp-check`).
   kifive_hub/       see section 12
   tests/
+  tools/            replay_benchmark.py (tracking-stability metrics of a .kfrec: gray bones,
+                    still-actor jitter, delay, sample modes), fetch_model_zips.py (CI model zip
+                    cache), make_pose2d_fixtures.py (protocol/testvectors/pose2d/)
   hub.example.toml  every hub.toml key with its default
 unreal/KiFiveLiveLink/   UE 5.5+ plugin. Source/KiFiveLiveLink (runtime module),
   Source/KiFiveLiveLinkEditor (editor module: the "+ Source" creation panel).
@@ -181,7 +184,7 @@ Python struct: `'<4sBBHQIqIIHHBBHHH4h'` (56 bytes) followed by `num_kpts` record
 | 40 | u8 | layout_id | 1 = COCO-WholeBody-133, 2 = Halpe-26 |
 | 41 | u8 | reserved = 0 | |
 | 42 | u16 | num_kpts | must equal the layout's count |
-| 44 | u16 | infer_time_100us | detector+pose time for this frame, in 0.1 ms |
+| 44 | u16 | infer_time_100us | processing time of this frame on the phone, in 0.1 ms (informational: the dashboard's *Infer ms*): frame copy + crop + pose model + decode. A synchronous detector run (the Python reference phones) is included; the Android app runs the detector asynchronously (4.7 step 3), so its run time is not |
 | 46 | u16 | person_score_q | detector/tracker score x 1000, clamp 0..1000 |
 | 48 | i16 x4 | bbox x1, y1, x2, y2 | pixels, rounded, clamp to i16 |
 | 56 | ... | keypoints | `num_kpts` x (x i16, y i16, conf u8) |
@@ -218,8 +221,8 @@ strict_layout=True)` checks it at decode time.
     "distortion_hint": [k1, k2, p1, p2, k3] | null   // OpenCV order
   },
   "model": {"id": "rtmw-m-256", "layout_id": 1, "backend": "qnn-htp" | "cpu", "loaded": true,
-            "precision": "fp32" | "a16w8", "error": "..."},   // precision, error: optional
-  "stats": {"fps": 59.8, "infer_ms": 9.4, "det_ms": 0.0, "dropped": 12,
+            "precision": "fp32" | "a16w8", "error": "...", "detail": "..."},  // precision, error, detail: optional
+  "stats": {"fps": 59.8, "infer_ms": 9.4, "det_ms": 31.0, "dropped": 12,
             "battery_pct": 81, "battery_temp_c": 37.5, "thermal_status": 0, "charging": true}
 }
 ```
@@ -229,6 +232,33 @@ Unknown keys must be ignored by the hub; missing keys mean "unknown" (the Androi
 fields). The hub reports values of the wrong JSON type as null. `thermal_status` is Android's
 `PowerManager.THERMAL_STATUS_*` (0 none ... 6 shutdown); from 2 (MODERATE) on, the phone slows its
 processing outside track mode (4.7) and the dashboard highlights the Thermal column.
+
+`stats`: `fps` = frames processed per second; `infer_ms` = median processing time per frame (the
+FRAME `infer_time`, 4.2: frame copy + crop + pose model + decode); `det_ms` = median person
+detector run (letterbox + model + decode; on the Android app it runs on its own thread and does
+not delay frames, 4.7 step 3); `dropped` = camera frames replaced before processing (4.7 step 7).
+The Android app always sends `infer_ms` and `det_ms` (0.0 when unknown). `model.detail` (optional)
+says how the sessions run, e.g. `"QNN HTP SM8750 (HTP v79), cached context; det CPU (XNNPACK, 2
+threads)"`.
+
+Optional `stats` keys of the Android app (older apps omit them; times in ms, medians over the last
+120 processed frames, detector times over its last 16 runs, rates over about 0.5 s):
+
+| Key | Meaning |
+|---|---|
+| `camera_fps` | frames the camera delivers per second |
+| `frame_ms` | whole processing-thread time per frame (copies, upload hand-off, pipeline, FRAME send) |
+| `copy_ms` | camera planes -> heap copy (plus the detector's frame copy on frames that start a detector run) |
+| `sample_ms` | pose crop sampling (YUV -> normalised model input) |
+| `pose_ms` | pose model run (ONNX Runtime `session.run`) |
+| `decode_ms` | SimCC decode and mapping to image pixels |
+| `det_input_ms`, `det_run_ms` | detector letterbox sampling and detector model run (parts of `det_ms`) |
+| `det_per_s` | detector runs per second |
+| `interval_p50_ms`, `interval_p90_ms`, `interval_max_ms` | capture-time gaps between consecutive processed frames |
+| `power_save` | bool: Android battery saver is on (`PowerManager.isPowerSaveMode`) |
+| `sustained_perf` | bool: `Window.setSustainedPerformanceMode` is active |
+| `debuggable` | bool: the app is a debuggable build (ART runs its Kotlin code several times slower) |
+| `thermal_headroom` | `PowerManager.getThermalHeadroom(10)`: 1.0 = the SEVERE thermal status (absent when unsupported) |
 
 ### 4.4 CONFIG / COMMAND JSON (hub -> phone)
 
@@ -359,13 +389,27 @@ name every 5 s.
    most every 66 ms (~15 fps) outside track mode. The Python reference `pose2d` (and the Kotlin
    pipeline with its default `PipelineConfig.emptySceneDetectorMs = 0`, as pinned by the
    fixtures) runs the detector on every such frame.
+   **Asynchronous detector (Android app).** The phone runs the detector on its own thread (CPU,
+   XNNPACK, 2 threads), so a detector run (tens to hundreds of ms on the CPU) never delays a
+   frame. When a detection is wanted (no tracked box, a held box (below), or `detector_interval`
+   frames since the previous run started) and no run is in flight, the processing thread copies
+   the frame for the detector and goes on with the tracker box (or without a box). A later frame
+   uses the result: with nobody tracked, its best box (found on the older frame; the tracker
+   refines it from the next frame on) becomes the box; while tracking, it replaces the tracked box
+   when its IoU with the box tracked *on the detector's frame* is < 0.5. When the tracker loses the
+   person, the pose model keeps running on the last box for at most 300 ms
+   (`PipelineConfig.holdBoxMs`; `person_score` = mean conf of the tracker keypoints with conf >=
+   0.3) until a detector result decides. The empty-scene wait counts from the start of the last
+   run that found nobody. Results of runs started before a tracker reset or a model change are
+   dropped. The Python reference and the Kotlin pipeline without a detector executor stay
+   synchronous (the fixtures).
 4. **Detector** (YOLOX-tiny HumanArt, end2end ONNX with NMS, input `1x3x416x416`, raw **BGR**
    0..255, no normalisation): letterbox the upright image (scale = min(416/w', 416/h'), top-left
    aligned, pad value 114), outputs `dets [1,N,5]` (x1,y1,x2,y2,score in letterboxed px) and
    `labels [1,N]`; keep label 0 and score >= 0.3; pick the box with the highest
    `score * (0.5 + 0.5*IoU(prev_box))` (IoU term only when a previous box exists); map back.
-   The Android app always runs the detector on the CPU (XNNPACK); only the pose model runs on the
-   NPU.
+   The Android app always runs the detector on the CPU (XNNPACK, 2 threads, on its own thread:
+   step 3); only the pose model runs on the NPU.
 5. **Pose crop** (mmpose TopDownGetBboxCenterScale + TopDownAffine): center = box center,
    scale = box size x 1.25, then fix aspect to `w/h = input_w/input_h` by growing the short side.
    Build the 2x3 affine that maps the rotated box to the model input (`input_w x input_h`,
@@ -412,27 +456,44 @@ The model catalogue supplies everything model-specific (input size, mean/std, la
 | `GET /models/{model_id}/{file}` | model files (`pose.onnx`, `det.onnx`, `meta.json`) |
 
 `GET /api/state` per phone: the HELLO/STATUS fields (values of the wrong JSON type are reported as
-null; `model` with `id`, `layout_id`, `backend`, `loaded`, `precision`, `error`), clock and link
+null; `model` with `id`, `layout_id`, `backend`, `loaded`, `precision`, `error`, `detail`; the
+optional STATUS `stats` keys of 4.3, null when not reported: `power_save`, `sustained_perf`,
+`debuggable`, `thermal_headroom`, `camera_fps`, `det_per_s`, `timings_ms` (`frame_ms`, `copy_ms`,
+`sample_ms`, `pose_ms`, `decode_ms`, `det_ms`, `det_input_ms`, `det_run_ms`) and `phone_interval_ms`
+(`{p50, p90, max}` from `interval_*_ms`)), `timing` (a one-line summary of where the phone's time
+goes, e.g. `pose 4 ms · crop 1 ms · det 45 ms async · 59/60 fps`, or null), clock and link
 statistics, `warnings` (`[{"level": "bad" | "warn" | "info", "text"}]`: impossible capture
 timestamps, model layout != hub layout, camera timestamp source UNKNOWN (converted or not), not
 calibrated / resolution changed, the phone needs the a16w8 variant of its model and the hub does not
 have it (its STATUS `soc` has no fp16 on the NPU, or its fp32 model fell back to the CPU), a model
-error the phone reports in `model.error`), `fusion` (the engine's per-phone statistics,
-`FusionEngine.device_stats()`: frames, wrong_layout, layout_id, layout_ok, bad_time,
-bad_time_recent, uncalibrated, in_calibration, image_size, image_size_ok, latency_p90_ms,
-delay_need_ms, fps, age_ms, contributing), `ts_converted` (the latest FRAME had TS_CONVERTED),
+error the phone reports in `model.error`; and, while the phone is online, performance warnings with
+a `cause`: `debuggable` (a debuggable build), `battery` (battery saver on, or battery <= 15 % and
+not charging), `thermal` (`thermal_headroom` >= 0.9), `npu` (`pose_ms` > 15 on `qnn-htp`), and while
+it streams FRAMEs: `fps` (track mode: it processes fewer than 80 % of its camera's frames, or the
+hub receives fewer than 20 FRAMEs/s), `irregular` (`fusion.irregular`, or in track mode
+`interval_max_ms` above 3 camera frame periods), `delay` (`fusion.delay_limited`)), `fusion` (the
+engine's per-phone statistics, `FusionEngine.device_stats()`: frames, wrong_layout, layout_id,
+layout_ok, bad_time, bad_time_recent, uncalibrated, in_calibration, image_size, image_size_ok,
+latency_p90_ms, delay_need_ms (p90 latency + p90 frame interval, 7.2), delay_limited (contributing,
+and its need + the 5 ms margin exceeds the adaptive delay's maximum `delay_max_ms`), fps,
+interval_ms (`{p50, p90, max, long}`: its last 120 capture intervals in ms, `long` = gaps of at
+least max(150 ms, 3 x median); null before 3 frames), irregular (p90 interval >= 2 x median, or >= 2
+long gaps), age_ms, contributing), `ts_converted` (the latest FRAME had TS_CONVERTED),
 `model_override` (the phone's own model choice, or null) and `model_wanted` (the model its CONFIG
-names). Top level: `models` (`model_id` of all phones, `layout_id`, `store` = the model store
-directory, `choices` = the models in the store plus configured models that are not in it, each
-with `id`, `name`, `layout_id`, `precision`, `base_id`, `local`, `usable` (the hub's layout),
-`label`; `warnings`: configured models (all phones or per phone) that are not in the store or have
-another layout, with the `kifive-hub models fetch` / `quantize` command that fixes it; the store is
-re-read every 5 s and each warning is also logged once); `calibration` (the calibration in use:
-`source` = `file` (saved as calibration.json), `wizard` (computed, not saved), `loaded` (a file
-loaded by name, `loaded_from`) or `uploaded` (a document, e.g. `kifive-hub sim --install-gt`),
-`saved_path`, cameras, world); `recording_error` (a recording that stopped on a write error);
-output stats include `resolved` and `resolve_error` (sections 10, 11); `wizard.last` holds the
-last wizard compute result.
+names). Top level: `engine` (`FusionEngine.stats()` plus tick, step and latency statistics and the
+dashboard `settings`; among them `delay_ms`, `delay_target_ms`, `delay_need_ms` (what the
+contributing phones need, margin included, before the clamp), `delay_max_ms`, `delay_limited` and
+`warnings`: the adaptive delay is held below the need); `models` (`model_id` of all phones,
+`layout_id`, `store` = the model store directory, `choices` = the models in the store plus
+configured models that are not in it, each with `id`, `name`, `layout_id`, `precision`, `base_id`,
+`local`, `usable` (the hub's layout), `label`; `warnings`: configured models (all phones or per
+phone) that are not in the store or have another layout, with the `kifive-hub models fetch` /
+`quantize` command that fixes it; the store is re-read every 5 s and each warning is also logged
+once); `calibration` (the calibration in use: `source` = `file` (saved as calibration.json),
+`wizard` (computed, not saved), `loaded` (a file loaded by name, `loaded_from`) or `uploaded` (a
+document, e.g. `kifive-hub sim --install-gt`), `saved_path`, cameras, world); `recording_error` (a
+recording that stopped on a write error); output stats include `resolved` and `resolve_error`
+(sections 10, 11); `wizard.last` holds the last wizard compute result.
 
 **Commands** (`POST /api/command` or WebSocket; every reply has `ok` and, on failure, `error`):
 
@@ -568,20 +629,41 @@ latency window (`FusionEngine.reset_device`). The hub then pings that phone at t
 ### 7.2 Buffers and interpolation (`buffer.py`)
 Per phone, a ring buffer (>= 1 s; 1.5 s by default) of decoded frames keyed by effective capture
 time in hub ns. Frames with an impossible capture time (section 2.2) are dropped and counted
-(`bad_time`). Tick time `T = now - delay`. `delay` adapts:
-`max_over_contributing_phones(p90(arrival - capture) + 1/fps) + 5 ms`, clamped to [15, 150] ms,
-smoothed (rise time constant 0.25 s, fall 3 s). A phone contributes when it is in the calibration
-with a matching image size, its latest FRAME uses the hub's layout, and it delivered a usable frame
-within the last 2 s; other phones never change the delay. The frame interval is needed because
-interpolating at `T` needs the first frame captured after `T`, which arrives up to one frame
-interval after the frame at `T`. This is a deliberate trade-off: about one frame of extra latency,
-16.7 ms at 60 fps. The delay never rises faster than half the elapsed time, and `T` increases
-strictly from tick to tick, also when the delay is raised at runtime (fixed delay, `set_delay`:
-the delay ramps up, about 2 s from 40 to 1000 ms). For each phone find frames `f0 (t0 <= T)` and
-`f1 (t1 > T)` with `t1 - t0 <= 2.5 / fps`: linearly interpolate x, y; conf = min(conf0, conf1). If
-only `f0` exists and `T - t0 <= 1 / fps`, hold `f0` with conf x 0.7. Otherwise the phone does not
-contribute this tick. `fps` is per phone, from the median capture interval of its buffered frames.
-FRAMEs without a person are buffered with all confidences 0.
+(`bad_time`). **Frame intervals**: per phone, the median `m` and the p90 `h`
+(`interval_percentile`) of its last 120 capture intervals, kept beyond the buffer horizon (a
+15 fps phone has only ~22 frames in 1.5 s, too few for a p90 that sees periodic stalls); clamped
+to 1 ms ... 1 s, `h >= m`; 1/60 s before 3 frames. The phone's `fusion.fps` (section 5) is `1 / m`.
+
+Tick time `T = now - delay`. `delay` adapts:
+`max_over_contributing_phones(p90(arrival - capture) + h) + 5 ms`, clamped to [15, 250] ms
+(`delay_min_ms`, `delay_max_ms`), smoothed (rise time constant 0.25 s, fall 3 s). A phone
+contributes when it is in the calibration with a matching image size, its latest FRAME uses the
+hub's layout, and it delivered a usable frame within the last 2 s; other phones never change the
+delay. The frame interval is needed because interpolating at `T` needs the first frame captured
+after `T`, which arrives up to one frame interval after the frame at `T`. This is a deliberate
+trade-off: about one frame of extra latency, 16.7 ms at 60 fps; the p90 interval (not the median)
+lets a phone with irregular frames be interpolated on most ticks too. When the clamp holds the
+adaptive delay more than 1 ms below the need, the engine reports `delay_limited` (per phone
+`fusion.delay_limited`: its own need exceeds the maximum) and the dashboard warns (section 5); such
+a phone's late frames are then held, or its joints are bridged from the other phones (7.3). The delay never rises faster
+than half the elapsed time, and `T` increases strictly from tick to tick, also when the delay is
+raised at runtime (fixed delay, `set_delay`: the delay ramps up, about 2 s from 40 to 1000 ms).
+
+**Sampling.** For each phone find frames `f0 (t0 <= T)` and `f1 (t1 > T)`:
+* `t1 - t0 <= min(400 ms, max(2.5 m, 3.5 h))`: linearly interpolate x, y; conf = min(conf0,
+  conf1);
+* else, if `f0` exists and `T - t0 <= min(250 ms, max(m, 2.5 h))` (the hold limit): hold `f0` with
+  conf x 0.7 while `T - t0 <= m`, then x a factor that decays linearly to 0.7 x 0.5 = 0.35 at the
+  hold limit (a held view loses weight step by step and drops out below `min_conf`). A hold older
+  than `m` is **stale** (7.3);
+* otherwise the phone does not contribute this tick.
+
+A regular 60 fps phone (`h = m`) is interpolated across up to 3.5 frames (two lost frames) and held
+for up to 2.5 frames; a 15 fps phone with stalls (`m` 50-67 ms, `h` 100 ms) is interpolated across
+up to 350 ms and held for up to 250 ms. `hub.toml` `[engine]`: `interp_max_gap_frames` (2.5),
+`interp_gap_hi_factor` (3.5), `interp_max_gap_ms` (400), `hold_max_frames` (1), `hold_hi_factor`
+(2.5), `hold_max_ms` (250), `hold_conf_factor` (0.7), `hold_end_factor` (0.5),
+`interval_percentile` (90). FRAMEs without a person are buffered with all confidences 0.
 
 ### 7.3 Triangulation (`triangulation.py`)
 Undistort each 2D point to normalised coordinates (`cv2.undistortPoints`, iterative), projection
@@ -596,7 +678,25 @@ retriangulate. The dropped view is chosen by leave-one-out (the removal that bes
 remaining views), not "largest residual of the all-view solution", which drops the good camera
 when the outlier camera faces it. A joint seen by exactly two views whose error exceeds
 `two_view_reject_factor` (3) x the threshold is invalid (two inconsistent rays have no majority).
-Joint confidence = mean conf of used views x min(1, (views-1)/2). **Left/right swap repair**
+Joint confidence = mean conf of used views x min(1, (views-1)/2).
+
+**Stale views** (7.2) are used only where nothing better exists. Before triangulation a stale
+view's confidence is set to 0 for every joint that has >= 2 views with conf >= `min_conf` from
+fresh (not stale) samples, or exactly one such view and a single-view continuation (below)
+available. So when both phones of a pair stalled at once, their held frames are triangulated.
+
+**Single-view continuation** (`single_view_max_ms` 500, 0 = off): a joint the triangulation leaves
+invalid that was triangulated from >= 2 views within the last 500 ms, and has a view with conf >=
+`min_conf`, is placed on the ray of its most confident view at the depth (in that camera) of its
+reference: its filtered position (7.4) at the last tick it was triangulated from >= 2 views. Not
+used when that point is more than `single_view_max_dist_m` (0.5 m) from the reference or the
+reference is less than 0.2 m in front of the camera. The reference is only ever set from
+multi-view ticks (never from continued points) and is cleared by a reset or a new calibration.
+Continued joints have views = 1 and conf = view conf x `single_view_conf_factor` (0.3), do not
+feed the body proportions (7.5), and are marked in `PoseResult.single_view`. A phone that stops for
+longer than 500 ms leaves its joints invalid as before (with 2 phones: gray bones, 7.6).
+
+**Left/right swap repair**
 (needs >= 3 active cameras): per camera, if swapping its left/right keypoints (flip pairs) reduces
 that camera's median body reprojection error (>= 4 body joints, against the robust triangulation)
 by > 40 % and by > 8 px for 3 consecutive ticks, the camera's swap state toggles and is applied from
@@ -626,7 +726,10 @@ i.e. the global rotation from the rest (T-pose, world-aligned) frame. Local rota
 * Ill-conditioned secondary (`|d x h| < 0.15`): use the previous frame's secondary
   (`G_prev · h0`), so twist holds instead of flipping.
 * Missing inputs (joint invalid): the bone keeps the previous local rotation, decaying to
-  rest over 0.5 s.
+  rest over 0.5 s. Such a bone is not *observed*; the dashboard's 3D view draws it gray. The
+  reported flag (`PoseResult.bone_observed`) changes only after the solver's flag has differed
+  for more than `observed_debounce_ms` (50 ms; 0 = off), so one-tick blips are not shown; the
+  first pose after a reset reports the solver's flags directly. The pose itself is not affected.
 * Clamp: finger 02/03 bones become hinge rotations about the parent's flexion axis, angle in
   [-10, 110] deg; finger 01 flexion [-30, 100], abduction +-25; thumb looser (+-45 all axes).
   Spine bones are slerps between pelvis and chest frames (1/5 ... 5/5), neck_01/neck_02
@@ -929,12 +1032,12 @@ Proximal/Intermediate/Distal (Left*/Right* prefixes). Details in `docs/research/
 | `quat.py` | batched quaternion helpers (wxyz) |
 | `clocksync.py` | 7.1 |
 | `buffer.py` | 7.2 |
-| `triangulation.py` | 7.3 |
+| `triangulation.py` | 7.3 incl. `SingleViewContinuation` |
 | `filters.py` | 7.4 |
 | `skeleton.py` | bones, parents, rest pose, proportions (7.5), FK utilities, curve names |
 | `solver.py` | 7.6 incl. foot contact and two-bone IK |
 | `face.py` | 7.7 |
-| `engine.py` | `FusionEngine`: buffers -> triangulate -> filter -> solve -> `PoseResult` (pure, no IO); runtime setters, per-phone `device_stats()` |
+| `engine.py` | `FusionEngine`: buffers -> triangulate -> filter -> solve -> `PoseResult` (pure, no IO); stale-view rule (7.3), observed-flag debounce (7.6); runtime setters, per-phone `device_stats()` |
 | `outputs/livelink.py` | KFLL encoder + UDP sender |
 | `outputs/osc.py`, `outputs/vmc.py` | OSC encoder, VMC mapping + sender |
 | `outputs/target.py` | output destination: IPv4 literal or host name resolved off the sending path (10) |
@@ -949,15 +1052,16 @@ Proximal/Intermediate/Distal (Left*/Right* prefixes). Details in `docs/research/
 | `virtual_phone.py` | webcam / video file as a phone (`kifive-hub virtual-phone`) |
 | `recorder.py` | record/replay incoming packets (`.kfrec`). Record `t_ns` = hub clock. The header has `settings` ({filter_strength, delay_ms, proportions_mode}) and `clocks` ({device_id: [[t_hub_send, t_phone_recv, t_phone_send, t_hub_recv], ...]}, the accepted pongs behind each phone's clock model at the start). Event records include `{"event": "settings", ...}` whenever a dashboard engine setting changes, and the engine actions (capture_proportions, neutral_face, reset_engine). Replay seeds the clock models from `clocks` (older files: each phone's first 10 pongs of the first 30 s), applies the settings, and resets a phone's buffers when its replayed clock model restarts. A write error ends the recording, never the phone intake. |
 | `gltf_export.py` | KiFive skeleton -> `.glb` for Unreal import |
-| `app.py`, `cli.py`, `__main__.py` | wiring (`HubApp`, the fusion tick, `Metronome`, model choices and warnings, saved calibrations) and the `kifive-hub` CLI (`run`, `sim`, `virtual-phone`, `replay`, `board`, `models`, `export-skeleton`, `calibrate`, `config`) |
+| `app.py`, `cli.py`, `__main__.py` | wiring (`HubApp`, the fusion tick, `Metronome`, model choices and warnings, per-phone performance warnings, saved calibrations) and the `kifive-hub` CLI (`run`, `sim`, `virtual-phone`, `replay`, `board`, `models`, `export-skeleton`, `calibrate`, `config`) |
 | `web/` | dashboard (vanilla JS, no CDN; canvas-based 3D view) |
 
 `PoseResult` (engine output, consumed by outputs and the dashboard):
 `timestamp_ns`, `joints_w (J,3)`, `joint_conf (J,)`, `bone_local_rot (64,4 wxyz)`,
 `bone_local_pos (64,3 m, W frame)`, `bone_global_rot (64,4)`, `bone_global_pos (64,3)`,
 `curves: dict[str, float]`, `contacts: (bool, bool)`, `views_used (J,)`, `per_camera` (per-camera
-stats), plus `layout_id`, `delay_ns`, `valid (J,)`, `bone_observed (64,)`, `root_scale`,
-`compute_ms` and `to_json()`.
+stats), plus `layout_id`, `delay_ns`, `valid (J,)`, `bone_observed (64,)` (debounced, 7.6),
+`root_scale`, `compute_ms`, `single_view (J,)` (continued from one view this tick, 7.3) and
+`to_json()`.
 
 ## 13. Unreal plugin (`unreal/KiFiveLiveLink`)
 

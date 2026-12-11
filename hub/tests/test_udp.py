@@ -244,7 +244,9 @@ def test_status_values_of_the_wrong_type_are_not_passed_on() -> None:
         "camera": {"width": 1280, "height": "720", "fps": 60.0, "upright_rotation_deg": xss, "focus_locked": "yes",
                    "timestamp_source": "UNKNOWN", "iso": 400},
         "model": {"id": "rtmw-m-256", "layout_id": "1", "loaded": True, "precision": 16, "error": "QNN: no fp16"},
-        "stats": {"battery_pct": xss, "battery_temp_c": 31.5, "thermal_status": 1.5, "charging": 1, "fps": "60"}}),
+        "stats": {"battery_pct": xss, "battery_temp_c": 31.5, "thermal_status": 1.5, "charging": 1, "fps": "60",
+                  "pose_ms": "4.1", "sample_ms": 1.2, "debuggable": "false", "power_save": 0, "thermal_headroom": True,
+                  "camera_fps": float("nan"), "interval_max_ms": [33.4], "det_per_s": 1.9}}),
         ("10.0.0.1", 1), clk())
     js = hub.phones[DID].to_json(clk())
     assert js["battery_pct"] is None and js["camera"]["upright_rotation_deg"] is None
@@ -253,7 +255,11 @@ def test_status_values_of_the_wrong_type_are_not_passed_on() -> None:
     assert js["device_model"] is None and js["android_sdk"] is None and js["thermal_status"] is None
     assert js["charging"] is None and js["phone_fps"] is None and js["battery_temp_c"] == 31.5
     assert js["model"] == {"id": "rtmw-m-256", "layout_id": None, "backend": None, "loaded": True, "precision": None,
-                           "error": "QNN: no fp16"}
+                           "error": "QNN: no fp16", "detail": None}
+    # the optional keys of newer apps (SPEC 4.3) likewise
+    assert js["timings_ms"]["pose_ms"] is None and js["timings_ms"]["sample_ms"] == 1.2 and js["det_per_s"] == 1.9
+    assert js["debuggable"] is None and js["power_save"] is None and js["thermal_headroom"] is None
+    assert js["camera_fps"] is None and js["phone_interval_ms"] == {"p50": None, "p90": None, "max": None}
     assert hub.phones[DID].upright_deg() is None and hub.phones[DID].model_layout_id() is None
 
 

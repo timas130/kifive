@@ -195,10 +195,11 @@ _CAMERA_FIELDS: dict[str, Callable[[Any], Any]] = {
     "camera_id": _str, "width": _int, "height": _int, "fps": _num, "timestamp_source": _str,
     "sensor_orientation": _int, "upright_rotation_deg": _num, "focus_locked": _bool, "exposure_locked": _bool,
     "exposure_ns": _int, "iso": _int}
-#: STATUS ``stats`` keys with per-stage timings (ms) that newer phone apps report; all optional.
-_TIMING_KEYS = ("det_ms", "pose_ms", "sample_ms", "decode_ms", "frame_interval_ms")
+#: STATUS ``stats`` per-stage times of the phone's pipeline (ms, medians over its recent frames;
+#: SPEC 4.3). ``det_ms`` is a spec key (0 = unknown), the others are optional keys of newer apps.
+_TIMING_KEYS = ("frame_ms", "copy_ms", "sample_ms", "pose_ms", "decode_ms", "det_ms", "det_input_ms", "det_run_ms")
 _MODEL_FIELDS: dict[str, Callable[[Any], Any]] = {"id": _str, "layout_id": _int, "backend": _str, "loaded": _bool,
-                                                  "precision": _str, "error": _str}
+                                                  "precision": _str, "error": _str, "detail": _str}
 
 
 @dataclass
@@ -353,9 +354,16 @@ class Phone:
             "battery_temp_c": _num(st.get("battery_temp_c")),
             "thermal_status": _int(st.get("thermal_status")),
             "charging": _bool(st.get("charging")),
+            # optional STATUS keys of newer apps (None = not reported): power and build state, the
+            # camera's delivered rate, per-stage timings, the phone's own capture intervals
             "power_save": _bool(st.get("power_save")),
-            # optional per-stage timings of the phone's pipeline (newer apps; None = not reported)
+            "sustained_perf": _bool(st.get("sustained_perf")),
+            "debuggable": _bool(st.get("debuggable")),
+            "thermal_headroom": _num(st.get("thermal_headroom")),
+            "camera_fps": _num(st.get("camera_fps")),
             "timings_ms": {k: _num(st.get(k)) for k in _TIMING_KEYS},
+            "det_per_s": _num(st.get("det_per_s")),
+            "phone_interval_ms": {q: _num(st.get(f"interval_{q}_ms")) for q in ("p50", "p90", "max")},
             "ts_converted": None if self.last_frame is None else self.last_frame.ts_converted,
             "frames": self.frames,
             "frames_no_clock": self.frames_no_clock,

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import time
 from pathlib import Path
 
@@ -427,15 +426,17 @@ async def test_dashboard_warns_about_layout_time_base_and_calibration(tmp_path: 
     add_phone(app, layout_id, port=6002, model={"layout_id": 2})
     add_phone(app, unknown_id, port=6003, camera={"timestamp_source": "UNKNOWN"}, offset=10**12)
     add_phone(app, extra_id, port=6004)
+    # 10 frames at 60 fps, each received 30 ms after its capture (synthetic times: the statistics
+    # that set the delay and the per-phone warnings do not depend on the machine's timing)
+    t_first = now_ns() - 300_000_000
     for k in range(10):
-        t = now_ns()
-        app.udp.handle(frame(ok_id, t - 30_000_000, size, seq=k + 1), ("10.0.0.2", 6001), t)
-        app.udp.handle(frame(layout_id, t - 30_000_000, size, layout_id=2, seq=k + 1), ("10.0.0.2", 6002), t)
+        tc = t_first + k * 16_666_667
+        t = tc + 30_000_000
+        app.udp.handle(frame(ok_id, tc, size, seq=k + 1), ("10.0.0.2", 6001), t)
+        app.udp.handle(frame(layout_id, tc, size, layout_id=2, seq=k + 1), ("10.0.0.2", 6002), t)
         # uptime base: elapsedRealtime minus 3 h of deep sleep, not converted, no TS flags
-        app.udp.handle(frame(unknown_id, t - 30_000_000 + 10**12 - 3 * 3600 * 10**9, size, seq=k + 1),
-                       ("10.0.0.2", 6003), t)
-        app.udp.handle(frame(extra_id, t - 30_000_000, size, seq=k + 1), ("10.0.0.2", 6004), t)
-        time.sleep(0.005)
+        app.udp.handle(frame(unknown_id, tc + 10**12 - 3 * 3600 * 10**9, size, seq=k + 1), ("10.0.0.2", 6003), t)
+        app.udp.handle(frame(extra_id, tc, size, seq=k + 1), ("10.0.0.2", 6004), t)
     app.engine.step(now_ns())
     st = json.loads(json.dumps(app.state(), allow_nan=False))
     by_id = {p["device_id"]: p for p in st["phones"]}
@@ -457,7 +458,11 @@ async def test_dashboard_warns_about_layout_time_base_and_calibration(tmp_path: 
                    ("10.0.0.2", 6003), now_ns())
     w = app._phone_warnings(app.udp.phones[unknown_id], app.udp.phones[unknown_id].to_json(now_ns()), None)
     assert w == [{"level": "info", "text": "camera timestamp source UNKNOWN: timestamps converted to elapsedRealtime"}]
-    assert math.isfinite(st["engine"]["delay_ms"]) and st["engine"]["delay_ms"] < 100
+    # the delay is what the good phones need (p90 latency 30 ms + p90 interval + 5 ms): the phone
+    # with impossible timestamps is in no latency statistics (it would hold the delay at its maximum)
+    assert by_id[unknown_id]["fusion"]["delay_need_ms"] is None
+    assert st["engine"]["delay_ms"] == pytest.approx(30.0 + 1000.0 / 60.0 + 5.0, abs=0.1)
+    assert not st["engine"]["delay_limited"]
 
 
 # ============================================================================================ simulated phones
@@ -490,24 +495,44 @@ async def test_simulated_phones_send_keypoints_in_preview_mode(tmp_path: Path) -
     assert app.poses > 0
 
 
+#: Per-phone warnings that measure the machine the test runs on: the simulated phones share the
+#: test's event loop, so a loaded CI runner delays and bunches their frames.
+LOAD_CAUSES = ("fps", "irregular", "delay")
+
+
+def load_independent(warnings: list[dict]) -> list[dict]:
+    return [w for w in warnings if w.get("cause") not in LOAD_CAUSES]
+
+
 async def test_a_phone_with_unconverted_uptime_timestamps_is_flagged_end_to_end(tmp_path: Path) -> None:
     """SimPhone with camera timestamp source UNKNOWN that does not convert (an old app): its FRAMEs
-    are dropped as bad_time, the dashboard says why, and the others' fusion delay stays low."""
+    are dropped as bad_time, the dashboard says why, and it does not raise the others' fusion delay
+    (its capture times are hours off: in the delay it would hold it at its maximum)."""
     app, simulator, st = await _sim_with_hub(tmp_path, "track", 4.0, phones=3, ts_unknown=(2,), ts_convert=False)
     bad = simulator.phones[2].device_id
+    good = [ph.device_id for ph in simulator.phones[:2]]
     by_id = {p["device_id"]: p for p in st["phones"]}
     assert by_id[bad]["camera"]["timestamp_source"] == "UNKNOWN" and by_id[bad]["ts_converted"] is False
     assert by_id[bad]["fusion"]["bad_time"] > 60 and not by_id[bad]["fusion"]["contributing"]
     assert any("do not match the hub clock" in w["text"] for w in by_id[bad]["warnings"])
-    for ph in simulator.phones[:2]:
-        p = by_id[ph.device_id]
-        assert p["warnings"] == [] and p["fusion"]["contributing"], p
-    assert st["engine"]["delay_ms"] < 80
+    for did in good:
+        p = by_id[did]
+        assert load_independent(p["warnings"]) == [] and p["fusion"]["contributing"], p
+    # its frames are in no latency statistics: the delay is what the good phones need. Not an
+    # absolute bound: the good phones' latency grows with the runner's load (85 ms delay seen on CI)
+    assert by_id[bad]["latency_ms"]["p90"] is None and by_id[bad]["fusion"]["delay_need_ms"] is None
+    eng = st["engine"]
+    assert not eng["delay_limited"] and eng["delay_ms"] < eng["delay_max_ms"]
+    sb = app.engine.buffers
+    app.engine.step(now_ns())             # after the run: the delay need and the phones' needs from the same frames
+    needs = [sb.delay_need_ns(did) for did in good]
+    assert sb.delay_need_ns(bad) is None and None not in needs
+    assert sb.delay.need_ns == pytest.approx(max(needs) + sb.delay.margin_ns)
     # the same phone converting its timestamps (the fixed app) is fine
     app, simulator, st = await _sim_with_hub(tmp_path / "b", "track", 3.0, phones=2, ts_unknown=(1,))
     p = {q["device_id"]: q for q in st["phones"]}[simulator.phones[1].device_id]
     assert p["ts_converted"] is True and p["fusion"]["bad_time"] == 0 and p["fusion"]["contributing"]
-    assert [w["level"] for w in p["warnings"]] == ["info"]
+    assert [w["level"] for w in load_independent(p["warnings"])] == ["info"]
 
 
 # ============================================================================================ models
@@ -737,56 +762,183 @@ async def test_simulator_installs_its_ground_truth_without_saving_it(tmp_path: P
 
 
 # ============================================================================================ slow phones
+def android_status(did: str, *, name: str = "Phone A", camera: dict | None = None, model: dict | None = None,
+                   **stats) -> dict:
+    """A STATUS body as the current Android app builds it (``PhoneStatus.toJson()`` in
+    android/core/.../messages/Messages.kt: the same keys, Kotlin Int / Long as JSON integers, Double
+    as JSON floats), every optional key filled, as in its test
+    ``statusTimingBreakdownKeysAreOptionalAndFitOneDatagram``. ``camera`` / ``model`` / ``stats``
+    keys override; a stats value of ``None`` drops the key (the app omits unknown values)."""
+    st = {"fps": 59.8, "infer_ms": 9.4, "det_ms": 61.2, "dropped": 123456, "battery_pct": 81, "battery_temp_c": 37.5,
+          "thermal_status": 1, "charging": False, "camera_fps": 60.0, "frame_ms": 11.3, "copy_ms": 0.4,
+          "sample_ms": 2.1, "pose_ms": 5.6, "decode_ms": 0.3, "det_input_ms": 9.8, "det_run_ms": 50.1,
+          "det_per_s": 1.9, "interval_p50_ms": 16.7, "interval_p90_ms": 16.8, "interval_max_ms": 33.4,
+          "power_save": False, "sustained_perf": False, "debuggable": False, "thermal_headroom": 0.42}
+    st.update(stats)
+    return {
+        "device_id": did, "name": name, "device_model": "SM-S928B", "soc": "SM8650", "android_sdk": 36,
+        "app_version": "0.1.0", "state": "track",
+        "camera": {"camera_id": "0", "physical_id": "2", "width": 1280, "height": 720, "fps": 60,
+                   "timestamp_source": "REALTIME", "sensor_orientation": 90, "upright_rotation_deg": 90.0,
+                   "focus_locked": True, "focus_distance_diopters": 0.35, "exposure_locked": True,
+                   "exposure_ns": 4000000, "iso": 5417, "intrinsics_hint": [968.123, 967.5, 639.5, 359.5, 0.0],
+                   "distortion_hint": [0.08, -0.21, 0.0011, -0.0007, 0.11], **(camera or {})},
+        "model": {"id": "rtmw-m-256-a16w8", "layout_id": 1, "backend": "qnn-htp", "loaded": True, "precision": "a16w8",
+                  "detail": "QNN HTP SM8750 (HTP v79), compiled in 12.3 s (cached); det CPU (XNNPACK, 2 threads)",
+                  **(model or {})},
+        "stats": {k: v for k, v in st.items() if v is not None},
+    }
+
+
+def old_android_status(did: str, **stats) -> dict:
+    """STATUS of an app from before the timing breakdown: the spec ``stats`` keys only (as in the
+    Android test ``statusEncodesSpecShape``)."""
+    st = {"fps": 59.8, "infer_ms": 9.4, "det_ms": 0.0, "dropped": 12, "battery_pct": 81, "battery_temp_c": 37.5,
+          "thermal_status": 0, "charging": True, **stats}
+    return {"device_id": did, "name": "Phone B", "device_model": "SM-S928B", "soc": "SM8650", "android_sdk": 36,
+            "app_version": "0.1.0", "state": "track",
+            "camera": {"camera_id": "0", "width": 1280, "height": 720, "fps": 60, "timestamp_source": "REALTIME"},
+            "model": {"id": "rtmw-m-256", "layout_id": 1, "backend": "qnn-htp", "loaded": True}, "stats": st}
+
+
+def status_row(status: dict, **hub) -> dict:
+    """Dashboard row (:meth:`Phone.to_json`) of an online phone whose latest STATUS is ``status``
+    (sent through the KFV1 JSON encoding), with the hub-measured values (``fps``,
+    ``last_frame_age_ms``, ...) set from ``hub``; streaming 60 frames/s by default."""
+    from kifive_hub.net.udp import Phone
+
+    body = P.decode(P.encode_json(P.MSG_STATUS, status)).body
+    row = Phone(device_id=body["device_id"], info=body, online=True).to_json(now_ns())
+    return {**row, "fps": 59.5, "last_frame_age_ms": 20.0, **hub}
+
+
+FS_GOOD = {"frames": 900, "irregular": False, "interval_ms": {"p50": 16.7, "p90": 16.7, "max": 33.3, "long": 0},
+           "delay_limited": False, "delay_need_ms": 50.0, "latency_p90_ms": 30.0}
+#: The measured take (two phones, 46 s): 14 frames/s with detector stalls, needs ~260 ms of delay.
+FS_TAKE = {"frames": 600, "irregular": True, "interval_ms": {"p50": 66.7, "p90": 100.0, "max": 366.7, "long": 3},
+           "delay_limited": True, "delay_need_ms": 262.0, "latency_p90_ms": 157.0}
+
+
+def causes(w: list[dict]) -> list[str]:
+    return [x["cause"] for x in w]
+
+
+def test_timing_breakdown_of_a_current_and_an_old_app() -> None:
+    """The phone's STATUS timings reach the dashboard row by key, with one compact line."""
+    from kifive_hub.app import phone_timing_summary
+
+    d = status_row(android_status("9f3c2a1b7d4e5f60"))
+    assert d["timings_ms"] == {"frame_ms": 11.3, "copy_ms": 0.4, "sample_ms": 2.1, "pose_ms": 5.6, "decode_ms": 0.3,
+                               "det_ms": 61.2, "det_input_ms": 9.8, "det_run_ms": 50.1}
+    assert d["camera_fps"] == 60.0 and d["phone_fps"] == 59.8 and d["det_per_s"] == 1.9
+    assert d["phone_interval_ms"] == {"p50": 16.7, "p90": 16.8, "max": 33.4}
+    assert d["power_save"] is False and d["sustained_perf"] is False and d["debuggable"] is False
+    assert d["thermal_headroom"] == 0.42 and d["model"]["detail"].startswith("QNN HTP SM8750")
+    assert phone_timing_summary(d) == "pose 6 ms · crop 2 ms · det 61 ms async · 60/60 fps"
+    # copy and decode only when they take 1 ms or more; fractions of a millisecond with one decimal
+    d = status_row(android_status("9f3c2a1b7d4e5f60", pose_ms=3.6, sample_ms=0.84, copy_ms=1.3, decode_ms=0.2,
+                                  fps=29.7, camera_fps=30.0, det_ms=0.0))
+    assert phone_timing_summary(d) == "pose 4 ms · crop 0.8 ms · copy 1 ms · 30/30 fps"
+    # an app from before the breakdown: the time per frame (detector included), the detector
+    old = status_row(old_android_status("00000000000000b2", infer_ms=56.9, det_ms=268.3))
+    assert old["timings_ms"]["det_ms"] == 268.3 and old["timings_ms"]["pose_ms"] is None
+    assert old["camera_fps"] is None and old["phone_interval_ms"] == {"p50": None, "p90": None, "max": None}
+    assert old["power_save"] is None and old["debuggable"] is None and old["model"]["detail"] is None
+    assert phone_timing_summary(old) == "model 57 ms · det 268 ms"
+    # nothing beyond infer_ms (the Infer column): no line
+    assert phone_timing_summary(status_row(old_android_status("00000000000000b2"))) is None
+
+
 def test_phone_performance_warnings() -> None:
-    """Why a phone makes the pose flicker or lag: slow or irregular frames, a delay need above the
-    maximum, battery saver / low battery. Optional STATUS timings are quoted when present."""
+    """Why a phone makes the pose flicker or lag, one warning per cause: what the phone reports
+    (debuggable build, battery saver / low battery, thermal headroom, a slow NPU) and what the hub
+    and the phone measure (processing rate, irregular frames, a delay need above the maximum). Old
+    apps that report none of the optional keys get the hub's own checks."""
     from kifive_hub.app import phone_perf_warnings
 
-    good = {"state": "track", "online": True, "fps": 59.5, "last_frame_age_ms": 20.0, "infer_ms": 9.0,
-            "battery_pct": 80, "charging": False, "power_save": None, "timings_ms": {}}
-    fs_good = {"frames": 900, "irregular": False, "interval_ms": {"p50": 16.7, "p90": 16.7, "max": 33.3, "long": 0},
-               "delay_limited": False, "delay_need_ms": 50.0, "latency_p90_ms": 30.0}
-    assert phone_perf_warnings(good, fs_good, 250.0) == []
-    # the measured take: 14 frames/s, detector stalls, needs ~260 ms, 7 % battery
-    slow = dict(good, fps=14.2, infer_ms=56.9, battery_pct=7, timings_ms={"det_ms": 268.3, "pose_ms": None})
-    fs_slow = {"frames": 600, "irregular": True, "interval_ms": {"p50": 66.7, "p90": 100.0, "max": 366.7, "long": 3},
-               "delay_limited": True, "delay_need_ms": 262.0, "latency_p90_ms": 157.0}
-    w = phone_perf_warnings(slow, fs_slow, 250.0)
+    did = "9f3c2a1b7d4e5f60"
+    assert phone_perf_warnings(status_row(android_status(did)), FS_GOOD, 250.0) == []
+    assert phone_perf_warnings(status_row(old_android_status(did)), FS_GOOD, 250.0) == []
+    # the measured take with the old app: 14 frames/s, detector stalls, ~260 ms delay need, 7 % battery
+    take_old = status_row(old_android_status(did, fps=7.1, infer_ms=56.9, det_ms=268.3, battery_pct=7,
+                                             charging=False), fps=14.2)
+    w = phone_perf_warnings(take_old, FS_TAKE, 250.0)
     text = " | ".join(x["text"] for x in w)
-    assert [x["level"] for x in w] == ["warn"] * 4, text
-    assert "processes only 14 frames/s (under 20)" in text and "person detector 268 ms" in text and "model 57 ms" in text
+    assert causes(w) == ["battery", "fps", "irregular", "delay"] and {x["level"] for x in w} == {"warn"}, text
+    assert "battery 7 % and not charging: connect a charger" in text
+    assert "processes only 14 frames/s (under 20)" in text
     assert "irregular frames: gaps up to 367 ms (median 67 ms, p90 100 ms)" in text
-    assert "the person detector (268 ms) probably blocks the pose processing" in text
+    assert "the person detector (268 ms) probably blocks the pose processing: update the kifive app" in text
     assert "needs a 262 ms output delay (latency p90 157 ms + frame interval p90 100 ms)" in text
-    assert "limited to 250 ms" in text and "battery 7 % and not charging" in text
-    # battery saver wins over the battery level; charging phones with a low battery are fine
-    w = phone_perf_warnings(dict(good, power_save=True, battery_pct=5), fs_good, 250.0)
-    assert [x["text"] for x in w] == ["battery saver is on: Android throttles the camera, CPU and NPU"]
-    assert phone_perf_warnings(dict(good, battery_pct=5, charging=True), fs_good, 250.0) == []
-    # no frame-rate verdict before the frames flow (startup), or outside track mode
-    assert phone_perf_warnings(dict(good, fps=5.0), dict(fs_good, frames=10), 250.0) == []
-    assert phone_perf_warnings(dict(good, fps=5.0, state="preview"), fs_good, 250.0) == []
-    assert phone_perf_warnings(dict(good, fps=5.0, last_frame_age_ms=5000.0), fs_good, 250.0) == []
-    # an idle phone: no frame checks, but the battery is still reported
-    w = phone_perf_warnings(dict(slow, state="idle"), fs_slow, 250.0)
-    assert [x["text"][:10] for x in w] == ["battery 7 "]
-    # newer apps report their pipeline timings: quoted in the frame-rate warning
-    w = phone_perf_warnings(dict(good, fps=12.0, timings_ms={"pose_ms": 45.0, "sample_ms": 4.0, "decode_ms": None}),
-                            fs_good, 250.0)
-    assert w[0]["text"].endswith("(phone: pose 45 ms, crop 4 ms)")
+    assert "limited to 250 ms" in text
+    # the same phone with the current app reporting every cause it knows: one warning per cause
+    take = status_row(android_status(did, camera={"fps": 30}, fps=14.2, camera_fps=30.0, pose_ms=45.0,
+                                     debuggable=True, power_save=True, battery_pct=7, charging=False,
+                                     thermal_headroom=0.93, interval_p50_ms=66.7, interval_p90_ms=100.0,
+                                     interval_max_ms=383.3), fps=14.0)
+    w = phone_perf_warnings(take, FS_TAKE, 250.0)
+    text = " | ".join(x["text"] for x in w)
+    assert causes(w) == ["debuggable", "battery", "thermal", "npu", "fps", "irregular", "delay"], text
+    assert w[0]["text"].startswith("debuggable APK: slow; install the current app")
+    assert w[1]["text"] == ("battery saver is on: Android throttles the camera, CPU and NPU (battery 7 % and not "
+                            "charging: connect a charger)")
+    assert "thermal headroom 0.93: the phone is about to throttle" in text
+    assert "NPU slower than expected: pose model 45 ms on qnn-htp" in text
+    assert "processes only 14 of the 30 frames/s its camera delivers" in text
+    assert "irregular frames: gaps up to 367 ms (median 67 ms, p90 100 ms); the phone's own processing stalls (gaps " \
+        "up to 383 ms there)" in text
+    assert "person detector" not in text                # its detector runs on its own thread
+    # each check on its own, at its threshold
+    def one(fs: dict = FS_GOOD, hub: dict | None = None, **status) -> list[str]:
+        """Warning texts of a current app's STATUS with ``status`` changes, ``hub`` row values."""
+        row = status_row(android_status(did, **status), **(hub or {}))
+        return [x["text"] for x in phone_perf_warnings(row, fs, 250.0)]
+
+    assert one(battery_pct=15) == ["battery 15 % and not charging: connect a charger (a low battery turns on the "
+                                   "battery saver, which throttles the phone)"]
+    assert one(battery_pct=16) == [] and one(battery_pct=5, charging=True) == [] and one(battery_pct=5, charging=None) == []
+    assert one(power_save=True) == ["battery saver is on: Android throttles the camera, CPU and NPU"]
+    assert one(thermal_headroom=0.89) == [] and one(thermal_headroom=None) == []
+    assert one(thermal_headroom=1.05)[0].startswith("thermal headroom 1.05: the phone is throttling")
+    assert one(pose_ms=15.0) == [] and one(pose_ms=40.0, model={"backend": "cpu"}) == []
+    assert one(pose_ms=15.1) == ["NPU slower than expected: pose model 15 ms on qnn-htp (2-8 ms expected)"]
+    # processing rate: under 0.8 x the camera's rate (phone), or under 20 frames/s received (hub)
+    assert one(fps=48.0, camera_fps=60.0) == []
+    assert one(fps=47.0, camera_fps=60.0) == ["processes only 47 of the 60 frames/s its camera delivers: fast motion "
+                                              "is tracked less accurately and the output delay grows"]
+    assert one(hub={"fps": 19.0})[0].startswith("processes only 19 frames/s (under 20)")    # FRAMEs lost on the way
+    # gaps the phone reports: more than 3 camera frame periods (50 ms at 60 fps, 100 ms at 30 fps)
+    assert one(interval_max_ms=50.0) == [] and one(interval_max_ms=90.0, camera={"fps": 30}) == []
+    assert one(interval_max_ms=60.0) == ["irregular frames on the phone: gaps up to 60 ms (median 17 ms, p90 17 ms), "
+                                         "more than 3 camera frames (50 ms)"]
+    # gaps the hub measures while the phone's own are short: lost on the network
+    fs_gaps = {**FS_GOOD, "irregular": True, "interval_ms": {"p50": 16.7, "p90": 33.4, "max": 200.0, "long": 2}}
+    assert one(fs=fs_gaps) == ["irregular frames: gaps up to 200 ms (median 17 ms, p90 33 ms); the phone processes "
+                               "its frames regularly (gaps up to 33 ms there): frames are lost or late on the network"]
+    # no frame-rate verdict before the frames flow (startup), outside track mode or when they stopped
+    assert one(fs={**FS_GOOD, "frames": 10}, hub={"fps": 5.0}, fps=5.0) == []
+    assert one(hub={"fps": 5.0, "state": "preview"}, fps=5.0) == []
+    assert one(hub={"fps": 5.0, "last_frame_age_ms": 5000.0}, fps=5.0) == []
+    # an idle phone: no frame checks, but what it reports about itself still counts
+    idle = status_row(android_status(did, debuggable=True, battery_pct=7, fps=0.0, camera_fps=0.0,
+                                     interval_max_ms=383.3), state="idle", fps=0.0, last_frame_age_ms=None)
+    assert causes(phone_perf_warnings(idle, FS_TAKE, 250.0)) == ["debuggable", "battery"]
 
 
 async def test_dashboard_shows_slow_phone_and_delay_warnings(tmp_path: Path) -> None:
+    """End to end: STATUS (as the Android app sends it) and FRAMEs in, the dashboard row out."""
     gt = ground_truth(2)
     app = make_app(tmp_path, calibration=gt)
     size = tuple(gt.cameras[0].image_size)
     a, b = gt.device_ids
     add_phone(app, a, port=6001)
     add_phone(app, b, port=6002)
-    status = {"device_id": a, "name": "slow", "state": "track",
-              "stats": {"fps": 7.1, "infer_ms": 86.9, "det_ms": 268.3, "battery_pct": 7, "charging": False,
-                        "power_save": False, "pose_ms": 50.0, "frame_interval_ms": 66.0, "unknown_key": 1}}
+    status = android_status(a, name="slow", camera={"fps": 30}, fps=7.1, camera_fps=30.0, infer_ms=86.9,
+                            det_ms=268.3, pose_ms=50.0, sample_ms=4.2, debuggable=True, battery_pct=7,
+                            interval_p50_ms=66.7, interval_p90_ms=100.0, interval_max_ms=383.3)
+    status["stats"]["unknown_key"] = 1
     app.udp.handle(P.encode_json(P.MSG_STATUS, status), ("10.0.0.2", 6001), now_ns())
+    app.udp.handle(P.encode_json(P.MSG_STATUS, old_android_status(b)), ("10.0.0.2", 6002), now_ns())
     # 40 frames over 2.6 s from each phone, phone a with 300 ms latency: the delay hits its maximum
     t_end = now_ns()
     t_start = t_end - 2_600_000_000
@@ -798,13 +950,20 @@ async def test_dashboard_shows_slow_phone_and_delay_warnings(tmp_path: Path) -> 
         app.engine.step(t_end - 1_000_000_000 + k * 16_666_667)
     st = json.loads(json.dumps(app.state(), allow_nan=False))
     by_id = {p["device_id"]: p for p in st["phones"]}
-    pa = by_id[a]
-    assert pa["power_save"] is False and pa["timings_ms"]["det_ms"] == 268.3 and pa["timings_ms"]["pose_ms"] == 50.0
-    assert pa["timings_ms"]["sample_ms"] is None and pa["fusion"]["delay_limited"]
+    pa, pb = by_id[a], by_id[b]
+    assert pa["debuggable"] is True and pa["power_save"] is False and pa["camera_fps"] == 30.0
+    assert pa["timings_ms"]["det_ms"] == 268.3 and pa["timings_ms"]["pose_ms"] == 50.0
+    assert pa["phone_interval_ms"]["max"] == 383.3 and pa["model"]["detail"].startswith("QNN HTP")
+    assert pa["timing"] == "pose 50 ms · crop 4 ms · det 268 ms async · 7/30 fps" and pa["fusion"]["delay_limited"]
     texts = [w["text"] for w in pa["warnings"]]
+    assert causes(pa["warnings"]) == ["debuggable", "battery", "npu", "fps", "irregular", "delay"], texts
     assert any("output delay" in t and "limited to 250 ms" in t for t in texts), texts
-    assert any(t.startswith("battery 7 % and not charging") for t in texts), texts
-    assert not by_id[b]["fusion"]["delay_limited"]
+    assert "processes only 7 of the 30 frames/s its camera delivers" in texts[3]
+    assert texts[4].startswith("irregular frames on the phone: gaps up to 383 ms (median 67 ms, p90 100 ms)")
+    # the old app: no breakdown; only the hub's own checks (it sends 15 frames/s)
+    assert pb["timing"] is None and pb["timings_ms"]["pose_ms"] is None and pb["debuggable"] is None
+    assert causes(pb["warnings"]) == ["fps"] and pb["warnings"][0]["text"].startswith("processes only 15 frames/s")
+    assert not pb["fusion"]["delay_limited"]
     eng = st["engine"]
     assert eng["delay_limited"] and eng["delay_max_ms"] == 250.0 and eng["delay_need_ms"] > 300.0
     assert [w["level"] for w in eng["warnings"]] == ["warn"] and "at its maximum (250 ms)" in eng["warnings"][0]["text"]

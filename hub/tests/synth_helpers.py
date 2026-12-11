@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import numpy as np
 
@@ -12,6 +13,11 @@ from kifive_hub.calibration.store import BoardConfig, Calibration, CameraCalib
 from kifive_hub.layouts import Layout
 
 B = S.BONE_INDEX
+
+#: Scale of the tests' wall-clock budgets (engine step time, end-to-end latency): 1 on the
+#: development machine, 2 on shared CI runners (other CPUs, Windows / macOS builds of Python, noisy
+#: neighbours; GitHub Actions sets CI), or ``KIFIVE_PERF_SCALE``.
+PERF_SCALE = float(os.environ.get("KIFIVE_PERF_SCALE") or (2.0 if os.environ.get("CI") else 1.0))
 
 
 def look_at(center: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

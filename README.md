@@ -41,9 +41,11 @@ Unreal (Live Link) and optionally to VRM tools (VMC protocol).
 ## Requirements
 
 * **Phones:** 3 or more Android 12+ (API 31+) phones with a Snapdragon SoC; 4 or more give better
-  coverage. Snapdragon 8 Gen 1 or newer run the default fp32 model on the NPU; Snapdragon 888 /
+  coverage. 2 phones work for a test (placed 60-120 degrees apart), with less robust tracking.
+  Snapdragon 8 Gen 1 or newer run the default fp32 model on the NPU; Snapdragon 888 /
   778G (HTP v68) and 7 Gen 4 need the quantized variant (`kifive-hub models quantize`). Other
-  phones fall back to the CPU, which is much slower.
+  phones fall back to the CPU, which is much slower. Keep the phones charging with battery saver
+  off during capture (Android throttles a phone in battery saver).
 * **PC:** Windows (usually the PC that runs Unreal), Linux or macOS with Python 3.11 or newer
   (3.12 or 3.13 recommended), on the same network as the phones.
 * **Unreal Engine 5.5 or newer** with a C++ toolchain to build the plugin (Visual Studio 2022 on
@@ -92,6 +94,7 @@ Other things to try (they use the default data directory; put `--data-dir sim-da
 kifive-hub run --mode track --record take1   # record the raw phone data to <data dir>/recordings/take1.kfrec
 kifive-hub replay take1.kfrec --info         # what a recording contains
 kifive-hub replay take1.kfrec --livelink 127.0.0.1:39600   # replay into Unreal
+python hub/tools/replay_benchmark.py ~/.kifive/recordings/take1.kfrec --defaults   # gray bones, jitter, delay of a take
 kifive-hub models fetch                      # download + convert the default model (rtmw-m-256)
 kifive-hub virtual-phone video.mp4 --loop    # a video file (or webcam index) as a phone; needs the model
 kifive-hub export-skeleton                   # KiFive.glb for Unreal's IK Retargeter workflow
@@ -106,8 +109,9 @@ The hub keeps its data (hub.toml, calibration, models, recordings) in `~/.kifive
 
 See **[docs/SETUP.md](docs/SETUP.md)**: choosing and mounting the phones, the router and the
 firewall, installing the hub on Windows, the models (and switching them), building and installing
-the Android app, printing the board, the calibration wizard (and restoring an earlier
-calibration), tracking, Unreal (Mannequin, MetaHuman, face curves), VMC, and troubleshooting.
+the Android app (and checking each phone's speed), printing the board, the calibration wizard
+(and restoring an earlier calibration), tracking, diagnosing a take, Unreal (Mannequin, MetaHuman,
+face curves), VMC, and troubleshooting.
 
 ## Tests
 
@@ -129,6 +133,8 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 cd android
 ./gradlew :core:test :app:assembleDebug     # add --offline when all dependencies are cached
 ./gradlew :app:lintDebug
+# app-debug.apk is profileable, not debuggable (debuggable builds run several times slower);
+# for a debugger or `adb shell run-as`: ./gradlew -Pkifive.debuggable=true :app:assembleDebug
 ```
 
 ```bash
@@ -141,29 +147,35 @@ ctest --test-dir build/kifive-ue-tests --output-on-failure
 
 ## Project status
 
-Verified in this repository (Linux, no phones, no Windows, no Unreal):
+Verified automatically (GitHub Actions CI, `.github/workflows/ci.yml`, on every push to `main`):
 
-* **Hub:** the full pytest suite (over 300 tests; some skip without the model zips or the QNN wheel).
-  Integration tests run the real `kifive-hub sim` over UDP and HTTP: 3 phones, sub-centimetre
-  body error against ground truth, 60 Hz fusion with a ~3 ms engine step, the calibration wizard
-  through the HTTP API on rendered ChArUco images, recording and replay. The quick start above
-  was run end to end (Live Link packets received on UDP).
+* **Hub:** the full pytest suite on Linux (Python 3.11, 3.13, 3.14), Windows (3.11, 3.14) and
+  macOS (3.14). Integration tests run the real `kifive-hub sim` over UDP and HTTP: 3 phones,
+  sub-centimetre body error against ground truth, 60 Hz fusion with a ~3 ms engine step, the
+  calibration wizard through the HTTP API on rendered ChArUco images, recording and replay.
 * **Calibration:** synthetic rendered board views (OpenCV 4.14 and 5.1), offline calibration from
   JPEG folders, printed-board PDF/PNG geometry.
 * **Models:** `kifive-hub models fetch` (conversion to static shapes, verified against the
-  original models), the a16w8 quantizer (accuracy measured on held-out crops; compiled for HTP
-  v68 and v73 with the x86 QNN tools and run in the QNN HTP host emulation).
+  original models); the a16w8 quantizer was additionally compiled for HTP v68 and v73 with the x86
+  QNN tools and run in the QNN HTP host emulation (not part of CI).
 * **Android:** `:core` unit tests on the JVM (golden packets, bit-exact pose2d fixtures, the real
-  RTMW model through desktop ONNX Runtime); `:app` builds and passes lint.
+  RTMW + YOLOX models through desktop ONNX Runtime); `:app` builds, passes lint, and the debug APK
+  is published as a CI artifact (`kifive-capture-debug-apk`).
 * **Unreal:** the pure C++ core (KFLL decoding against golden vectors and hub-produced fixtures,
-  fuzzing, retarget math incl. the UE5 Mannequin reference pose) with g++ and clang.
+  fuzzing, retarget math incl. the UE5 Mannequin reference pose) with GCC and Clang (sanitizers),
+  Apple Clang and MSVC.
 
-Needs real hardware and has **not** been run:
+Run on real hardware so far: one short 2-phone test (Snapdragon 8 Elite and 8 Elite Gen 5, pose
+model on the NPU): discovery, clock sync, calibration and tracking worked over Wi-Fi, but the
+phones processed only 7-17 frames/s with periodic stalls, which made the pose flicker. The fixes
+for that (asynchronous person detector, non-debuggable APK, hub tolerance for slow or irregular
+phones) are tested against that recording and in simulation, not yet on the phones.
 
-* The Android app on a phone: Camera2 locking and 60 fps, QNN on the NPU (graph compile, latency,
-  the a16w8 fallback), discovery, uploads, thermal behaviour.
-* The hub on Windows (60 Hz tick pacing, firewall, socket behaviour) and with real phones over
-  Wi-Fi (latency, clock sync, calibration with a printed board).
+Not run yet:
+
+* The Android app at full speed on a phone (target: near the camera rate; the phone's timing line
+  shows it), the a16w8 fallback on a v68 phone, long takes (thermal behaviour).
+* The hub on a Windows PC with real phones (60 Hz tick pacing, firewall).
 * The Unreal plugin: it has not been compiled with Unreal Build Tool or run in the editor;
   `KiFive.glb` has not been imported into Unreal; MetaHuman / ARKit face setups and VMC
   receivers are untested.
