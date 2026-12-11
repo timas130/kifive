@@ -4,6 +4,7 @@ import app.kifive.capture.core.sync.PongBuilder
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -111,6 +112,19 @@ class ProtocolTest {
         assertNull(DeviceId.parse("1".repeat(17)))
         val r = DeviceId.random()
         assertEquals(r, DeviceId.parse(DeviceId.toHex(r)))
+    }
+
+    @Test
+    fun deviceIdFromAndroidId() {
+        // First 8 bytes of SHA-256("kifive.device_id:" + the lowercase ANDROID_ID), big-endian.
+        val md = java.security.MessageDigest.getInstance("SHA-256").digest("kifive.device_id:4f2a9c1e7b3d5a60".toByteArray())
+        val hex = md.take(8).joinToString("") { "%02x".format(it) }
+        assertEquals(hex, DeviceId.toHex(DeviceId.fromAndroidId("4f2a9c1e7b3d5a60")!!))
+        assertEquals(DeviceId.fromAndroidId("4f2a9c1e7b3d5a60"), DeviceId.fromAndroidId(" 4F2A9C1E7B3D5A60 "))
+        assertNotEquals(DeviceId.fromAndroidId("4f2a9c1e7b3d5a60"), DeviceId.fromAndroidId("4f2a9c1e7b3d5a61"))
+        assertNull(DeviceId.fromAndroidId(null))
+        assertNull(DeviceId.fromAndroidId(""))
+        assertNull(DeviceId.fromAndroidId("0000000000000000"))
     }
 
     @Test

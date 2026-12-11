@@ -131,10 +131,12 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 ```bash
 # Android (JDK 17+, Android SDK platform 37.2 + build-tools 37.0.0 via ANDROID_HOME or local.properties)
 cd android
-./gradlew :core:test :app:assembleDebug     # add --offline when all dependencies are cached
+./gradlew :core:test :app:assembleRelease   # add --offline when all dependencies are cached
 ./gradlew :app:lintDebug
-# app-debug.apk is profileable, not debuggable (debuggable builds run several times slower);
-# for a debugger or `adb shell run-as`: ./gradlew -Pkifive.debuggable=true :app:assembleDebug
+# app-release.apk (R8-optimized) and app-debug.apk (:app:assembleDebug, no R8) are both
+# profileable, not debuggable (debuggable builds run several times slower), and both are signed
+# with the committed public key (android/signing/README.md).
+# For a debugger or `adb shell run-as`: ./gradlew -Pkifive.debuggable=true :app:assembleDebug
 ```
 
 ```bash
@@ -159,8 +161,11 @@ Verified automatically (GitHub Actions CI, `.github/workflows/ci.yml`, on every 
   original models); the a16w8 quantizer was additionally compiled for HTP v68 and v73 with the x86
   QNN tools and run in the QNN HTP host emulation (not part of CI).
 * **Android:** `:core` unit tests on the JVM (golden packets, bit-exact pose2d fixtures, the real
-  RTMW + YOLOX models through desktop ONNX Runtime); `:app` builds, passes lint, and the debug APK
-  is published as a CI artifact (`kifive-capture-debug-apk`).
+  RTMW + YOLOX models through desktop ONNX Runtime); `:app` builds and passes lint. Every run
+  publishes the app as `kifive-capture-<version>.apk` (release build, R8) and
+  `kifive-capture-<version>-debug.apk`, checked to be signed with the public kifive key and not
+  debuggable; a tag `v1.2.3` also creates a GitHub release with the APK. The R8 build is checked
+  for the ONNX Runtime classes its native code needs, but has not run on a phone yet.
 * **Unreal:** the pure C++ core (KFLL decoding against golden vectors and hub-produced fixtures,
   fuzzing, retarget math incl. the UE5 Mannequin reference pose) with GCC and Clang (sanitizers),
   Apple Clang and MSVC.

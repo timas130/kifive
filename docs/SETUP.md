@@ -328,21 +328,30 @@ To go back, set `layout_id = 1` and an RTMW model.
 
 ## 5. The Android app
 
-### 5.1 Build and install
+### 5.1 Get and install the app
 
-You need the Android SDK (platform 37.2, build-tools 37.0.0) and JDK 17 or newer; Android Studio
-brings a JDK, and its SDK Manager installs the SDK packages. Either open the `android` folder in a current Android Studio and run the `app`
-configuration, or build on the command line:
+**Download it** (no build tools needed). Every CI run on GitHub builds the app: open the
+repository's *Actions* tab, pick the newest successful **CI** run on `main` and download
+**`kifive-capture-<version>.apk`** from its *Artifacts* (about 95 MB, arm64; you have to be signed
+in to GitHub). A tagged version (`v1.2.3`) is also attached to the repository's *Releases*. The
+same run also has `kifive-capture-<version>-debug.apk`, the same app built without the R8 code
+optimizer, for when you suspect R8 broke something.
+
+**Or build it.** You need the Android SDK (platform 37.2, build-tools 37.0.0) and JDK 17 or newer;
+Android Studio brings a JDK, and its SDK Manager installs the SDK packages. Either open the
+`android` folder in a current Android Studio and run the `app` configuration, or build on the
+command line:
 
 ```powershell
 cd C:\kifive\android
-.\gradlew.bat :app:assembleDebug        # Linux/macOS: ./gradlew :app:assembleDebug
+.\gradlew.bat :app:assembleRelease     # Linux/macOS: ./gradlew :app:assembleRelease
 ```
 
 (Point Gradle at the SDK with `ANDROID_HOME` or a `local.properties` file containing
-`sdk.dir=...`.) The APK is `app\build\outputs\apk\debug\app-debug.apk` (about 130 MB, arm64).
+`sdk.dir=...`.) The APK is `app\build\outputs\apk\release\app-release.apk`;
+`:app:assembleDebug` builds `app\build\outputs\apk\debug\app-debug.apk` (no R8, about 120 MB).
 
-This APK is **not debuggable** (it is *profileable*, for Perfetto and simpleperf): Android runs
+Neither APK is **debuggable** (both are *profileable*, for Perfetto and simpleperf): Android runs
 the code of debuggable apps several times slower, which costs a phone much of its frame rate. To
 attach a debugger or use `adb shell run-as`, build a debuggable APK with
 `.\gradlew.bat -Pkifive.debuggable=true :app:assembleDebug`; the phone then warns *"debuggable
@@ -360,12 +369,24 @@ $env:Path += ";$env:ANDROID_HOME\platform-tools"
 
 Running the `app` configuration from Android Studio needs none of this.
 
-On each phone enable *Developer options* (Settings > About phone > tap *Build number* 7 times) and
-*USB debugging*, connect it by USB and install:
+**Install.** Either copy the APK to the phone and open it (Android asks once to allow installing
+apps from your browser or file manager), or enable *Developer options* (Settings > About phone >
+tap *Build number* 7 times) and *USB debugging*, connect the phone by USB and run:
 
 ```powershell
-adb install -r app\build\outputs\apk\debug\app-debug.apk
+adb install -r kifive-capture-<version>.apk     # or app\build\outputs\apk\release\app-release.apk
 ```
+
+Every kifive APK, downloaded or built anywhere, is signed with the same public key
+(`android/signing/README.md`), so a newer one installs over an older one and keeps the phone's
+settings. Two exceptions need an uninstall first (Android says *"App not installed"*, adb
+`INSTALL_FAILED_UPDATE_INCOMPATIBLE` or `INSTALL_FAILED_VERSION_DOWNGRADE`):
+
+* **An app from before 2026-12-11**, which was signed with another key. This happens once.
+  Uninstalling resets the phone's settings and gives it a new `device_id`, so the hub sees a new
+  phone: calibrate it again (section 8). Later reinstalls keep the `device_id`.
+* **An older version over a newer one.** CI APKs are numbered by run (`versionCode`); APKs you
+  build yourself are number 1, so a self-built APK does not install over a downloaded one.
 
 ### 5.2 Permissions
 
@@ -899,6 +920,7 @@ Set it up:
 
 | Symptom | Cause and fix |
 |---|---|
+| **"App not installed"** when installing kifive capture (adb: `INSTALL_FAILED_UPDATE_INCOMPATIBLE` or `INSTALL_FAILED_VERSION_DOWNGRADE`) | The installed app is signed with another key (an app from before 2026-12-11) or is a newer version (a self-built APK over a downloaded one). Uninstall kifive capture and install again (5.1). After the key change the phone has a new `device_id`: calibrate it again. |
 | **Phones do not find the hub** (no hub in *Connect*) | Phones and PC on the same router/SSID? Client/AP isolation or a guest network blocks broadcasts. Android 17: local network permission (*Allow*). The beacon goes to `255.255.255.255` and each interface's broadcast address (on Windows the hub assumes /24 subnets); if the phones still do not see it, add the network's broadcast address, e.g. `beacon_targets = ["192.168.50.255"]`, to `[network]`. You can always enter the PC's address manually (*Connect* > *Hub address*). |
 | Phone shows the hub but stays `connecting to ...` / `(waiting for CONFIG)`, dashboard shows no phone | The PC firewall blocks UDP 39500 inbound (the beacon is outbound, so it still gets through): section 3.2, check for a python.exe *block* rule. |
 | Dashboard shows the phone, but no previews / calibration uploads (`upload: ...` on the phone) | TCP 39580 blocked by the firewall, or the hub advertises the wrong address: set `advertise_host = "<PC address>"` in `[network]`. |
@@ -909,7 +931,7 @@ Set it up:
 | **Jitter** | Check the calibration RMS (8.5) and that no phone moved; lock focus and exposure; more light (shorter exposures); add phones or raise them so the body is not occluded; raise *Filter strength*; check the phones' *Loss* and latency in the Phones table (Wi-Fi quality); in Unreal try *Use Hub Timestamps*. |
 | **Latency too high** | The delay follows the slowest contributing phone (Engine card shows it): find the phone with the highest latency p90 in the Phones table (Wi-Fi signal, heat). Use 5/6 GHz, the PC on Ethernet, 60 fps. A fixed lower delay trades latency for jitter. In Unreal use *Evaluation Mode = Latest* (10.7). |
 | **Pose flickers gray** (bones turn gray and back) / Engine card: *"output delay at its maximum ..."* | Phones deliver frames late or irregularly. Read the warnings under each phone in the Phones table: *"irregular frames ..."*, *"processes only ..."*, *"needs a N ms output delay ... but the delay is limited to 250 ms ..."*, *"debuggable APK ..."*, *"battery saver is on ..."*, *"battery N % and not charging ..."*, *"thermal headroom ..."*, *"NPU slower than expected ..."*, and fix that phone (*Phone slow*, next row). With 2 phones a joint that one phone loses for more than 0.5 s turns gray: place them 60-120 degrees apart (section 1), or add a third phone. To measure a take before and after a change, record it and run `hub\tools\replay_benchmark.py` (9.6). |
-| **Phone slow** (dashboard *"processes only ..."* / *"irregular frames ..."*, orange `interval` line on the phone) | Read the phone's timing lines (5.6). Large `copy` / `crop` / `dec`: a debuggable build (*"debuggable build ..."* on the phone, *"debuggable APK ..."* in the dashboard: install the normal `app-debug.apk`, 5.1), battery saver or a low battery (charge, battery saver off), or heat (*Phone hot* below). Large `pose` with `[qnn-htp]` (*"NPU slower than expected ..."*): *Performance mode (HTP)* = *burst*; `[cpu]`: the model is not on the NPU (*Model on the CPU* below). Dashboard *"irregular frames ... frames are lost or late on the network"*: the phone itself is regular, check the Wi-Fi (*Loss* column). Gaps of 300-400 ms about every 2 s with an app from before the person detector got its own thread: install the current app. 30 fps (9.4) halves the load. |
+| **Phone slow** (dashboard *"processes only ..."* / *"irregular frames ..."*, orange `interval` line on the phone) | Read the phone's timing lines (5.6). Large `copy` / `crop` / `dec`: a debuggable build (*"debuggable build ..."* on the phone, *"debuggable APK ..."* in the dashboard: install a normal APK, 5.1), battery saver or a low battery (charge, battery saver off), or heat (*Phone hot* below). Large `pose` with `[qnn-htp]` (*"NPU slower than expected ..."*): *Performance mode (HTP)* = *burst*; `[cpu]`: the model is not on the NPU (*Model on the CPU* below). Dashboard *"irregular frames ... frames are lost or late on the network"*: the phone itself is regular, check the Wi-Fi (*Loss* column). Gaps of 300-400 ms about every 2 s with an app from before the person detector got its own thread: install the current app. 30 fps (9.4) halves the load. |
 | Skeleton wrong or flipping left/right | A phone sees the person mirrored or badly: check its preview keypoints; recalibrate if a phone moved; the hub repairs left/right swaps only with 3+ phones seeing the person. |
 | Avatar floats above / sinks into the floor | Floor step (8.3) missing or done with the board upside down; in Unreal, *Pelvis Scale Override* on the retarget asset. |
 | **Phone hot** (amber/red *Thermal* in the dashboard, "phone is hot" on the phone) | Screen off, a fan, no direct sun, no case, *Performance mode (HTP)* = balanced, or 30 fps (9.4). |

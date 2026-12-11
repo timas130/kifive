@@ -174,7 +174,7 @@ Python struct: `'<4sBBHQIqIIHHBBHHH4h'` (56 bytes) followed by `num_kpts` record
 | 4 | u8 | type = 0x10 | |
 | 5 | u8 | version = 1 | |
 | 6 | u16 | flags | bit0 PERSON (a person was found; if 0 all confs are 0), bit1 TS_REALTIME (camera timestamp source is REALTIME), bit2 ROTATED_CROP (model ran on a rotated crop, i.e. upright rotation != 0; informational), bit3 TS_CONVERTED (camera timestamp source is UNKNOWN and the phone converted `capture_ts_ns` from the uptime base to the elapsedRealtime base, section 2.2; informational: hub timing does not depend on it) |
-| 8 | u64 | device_id | random, generated once per install |
+| 8 | u64 | device_id | made once and kept in the app's settings: the first 8 bytes (big-endian) of SHA-256 of `"kifive.device_id:" + ANDROID_ID` (per phone and app signing key, so it survives a reinstall), random if the phone has no ANDROID_ID |
 | 16 | u32 | frame_seq | increments per camera frame processed (wraps) |
 | 20 | i64 | capture_ts_ns | `Image.getTimestamp()` (start of exposure), phone clock (elapsedRealtime base; converted when the timestamp source is UNKNOWN, 2.2) |
 | 28 | u32 | exposure_ns | `SENSOR_EXPOSURE_TIME` of this frame (0 if unknown) |

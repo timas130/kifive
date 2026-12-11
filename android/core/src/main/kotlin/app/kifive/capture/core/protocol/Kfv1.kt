@@ -308,6 +308,22 @@ object DeviceId {
         return java.lang.Long.parseUnsignedLong(t, 16)
     }
 
+    /**
+     * The id for Android's `Settings.Secure.ANDROID_ID`, or null if there is none. Since Android 8
+     * that value is per device, user and app signing key, and stays the same when the app is
+     * uninstalled and installed again. Every kifive APK is signed with one key
+     * (android/signing/), so a reinstalled phone keeps its id and the hub's calibration of it.
+     * Hashed, so the raw value never leaves the phone.
+     */
+    fun fromAndroidId(androidId: String?): Long? {
+        val a = androidId?.trim()?.lowercase()
+        if (a.isNullOrEmpty() || a.all { it == '0' }) return null
+        val h = java.security.MessageDigest.getInstance("SHA-256").digest("kifive.device_id:$a".toByteArray())
+        var v = 0L
+        for (i in 0 until 8) v = (v shl 8) or (h[i].toLong() and 0xFF)
+        return v.takeIf { it != 0L }
+    }
+
     /** A fresh random non-zero id. */
     fun random(rng: java.util.Random = java.security.SecureRandom()): Long {
         var v: Long

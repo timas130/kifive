@@ -71,20 +71,48 @@ Requirements: JDK 17+ (21 works), Android SDK with `platforms;android-37.2` and
 ```bash
 cd android
 export ANDROID_HOME=/opt/android-sdk
-./gradlew :core:test :app:assembleDebug      # unit tests + APK
+./gradlew :core:test :app:assembleRelease    # unit tests + release APK
+./gradlew :app:assembleDebug                 # the same app without R8
 ./gradlew :app:lintDebug                     # Android lint (~40 s)
 ```
 
-The APK is `app/build/outputs/apk/debug/app-debug.apk` (~130 MB: the QNN runtime ships HTP
-skel libraries for v68...v85 and the 92 MB on-device graph compiler `libQnnHtpPrepare.so`).
+| Build | APK | |
+|---|---|---|
+| release | `app/build/outputs/apk/release/app-release.apk` (~95 MB) | R8 shrinks and optimizes the code (25 MB of dex down to 2.5 MB), without renaming anything (`-dontobfuscate`); ONNX Runtime and the QNN plugin are kept whole (`proguard-rules.pro`). `-Pkifive.minify=false` builds it without R8. R8 changes line numbers: retrace a stack trace with `app/build/outputs/mapping/release/mapping.txt` (CI: `kifive-capture-<version>-mapping.txt.gz`). |
+| debug | `app/build/outputs/apk/debug/app-debug.apk` (~120 MB) | No R8. |
 
-The debug APK is **not debuggable** (but `profileable`): ART turns off most compiler
+Most of the size is native code: the QNN runtime ships HTP skel libraries for v68...v85 and the
+92 MB on-device graph compiler `libQnnHtpPrepare.so`. Both APKs carry Qualcomm's licence and
+notices for it in `assets/licenses/qnn-runtime/` (copied from the AAR by the `qnnRuntimeNotices`
+task; THIRD_PARTY_NOTICES.md).
+
+Neither APK is **debuggable** (both are `profileable`): ART turns off most compiler
 optimizations in debuggable apps, which makes the per-frame Kotlin work (YUV crop sampling,
 detector letterbox) several times slower and cost the first two-phone test most of its frame
 rate. For a debugger or `adb shell run-as`, build a debuggable APK with
 `./gradlew -Pkifive.debuggable=true :app:assembleDebug`; the status panel then warns, and STATUS
-reports `"debuggable": true`. `:app:assembleRelease` gives an equivalent APK
-(`app-release.apk`, also signed with the debug key).
+reports `"debuggable": true`.
+
+**Signing and versions.** Both build types are signed with one committed, public key
+(`signing/README.md`), so any kifive APK, from CI or from any computer, installs over any other.
+`versionCode` is 1 unless `-Pkifive.versionCode=N` is given; CI passes its run number, so a newer
+CI APK installs over an older one, and a self-built APK (1) does not install over a CI APK
+(uninstall first). `versionName` is `baseVersionName` from `app/build.gradle.kts`;
+`-Pkifive.versionName=X` replaces it and `-Pkifive.versionSuffix=S` appends to it (CI:
+`-ci.<run>+<commit>`, and the tag's version for a tag `v*`). The phone shows it in Settings and
+sends it in STATUS (`app_version`, shown by the hub).
+
+**CI** (`.github/workflows/ci.yml`, job *Android app*) runs the unit tests with the real models,
+builds both APKs and lint, checks each APK with `.github/scripts/check_apk.sh` (signed with the
+public key, the run's versionCode, not debuggable, licence files present) and uploads
+`kifive-capture-<version>.apk`, `kifive-capture-<version>-debug.apk` and the R8 mapping as run
+artifacts. A pushed tag `v1.2.3` builds version `1.2.3` and, when every job passes, publishes a
+GitHub release with the APK and its mapping (job *GitHub release*; a tag with a `-`, such as
+`v1.3.0-beta.1`, makes a pre-release):
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
 
 **Windows** (PowerShell): `gradlew.bat` needs `JAVA_HOME`; Android Studio's bundled JBR works.
 `adb` is in `<sdk>\platform-tools` (Android Studio's SDK is in `%LOCALAPPDATA%\Android\Sdk`),
@@ -124,9 +152,13 @@ debuggable build. On a 2.3 GHz Xeon: crop 0.8 ms (old ByteBuffer sampler 1.7 ms;
 ## Install and first run
 
 ```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/release/app-release.apk   # or a kifive-capture-*.apk from CI
 adb logcat -s kifive kifive.camera kifive.ort kifive.models kifive.udp kifive.proc onnxruntime
 ```
+
+If Android refuses the update (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`: an app from before the
+public key; `INSTALL_FAILED_VERSION_DOWNGRADE`: a lower versionCode), uninstall it first
+(`signing/README.md`).
 
 1. Allow the camera. The screen stays on; the camera runs while the app is in the foreground.
 2. Start the hub on the PC (same Wi-Fi). The phone listens for its beacon (UDP 39501) and

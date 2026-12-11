@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main, "claude/**"]
+    # A tag v1.2.3 also publishes a GitHub release with the APK (job "release").
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -21,6 +23,10 @@ defaults:
 # The model zips the tests need (~190 MB from download.openmmlab.com) are downloaded once by the
 # "models" job and shared through the Actions cache; the key changes with the model catalogue.
 # Failed steps are reported as annotations on the run page by .github/scripts/ci_annotate.py.
+# Every run publishes the capture app as kifive-capture-<version>.apk (release build) and
+# kifive-capture-<version>-debug.apk, both signed with the committed public key
+# (android/signing/README.md); versionCode is the run number, so a newer run's APK installs over
+# an older one.
 jobs:
   models:
     name: Model zips
@@ -136,6 +142,9 @@ jobs:
         # commands lose -o pipefail and a failing Gradle build passes through "| tee".
         shell: bash
         working-directory: android
+    outputs:
+      release-apk: ${{ steps.apks.outputs.release-apk }}
+      release-mapping: ${{ steps.apks.outputs.release-mapping }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
@@ -155,14 +164,51 @@ jobs:
           key: model-zips-v1-${{ hashFiles('hub/kifive_hub/models.py', 'hub/tools/fetch_model_zips.py') }}
           enableCrossOsArchive: true
           fail-on-cache-miss: true
-      - name: Unit tests (with the real RTMW + YOLOX models), APK, lint
+      - name: App version
+        # versionCode: the run number (a re-run keeps it). versionName: the tag for v* tags
+        # (v1.2.3 -> 1.2.3), otherwise the version in app/build.gradle.kts + "-ci.<run>+<commit>".
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            name_arg="-Pkifive.versionName=${GITHUB_REF_NAME#v}"
+          else
+            name_arg="-Pkifive.versionSuffix=-ci.$GITHUB_RUN_NUMBER+${GITHUB_SHA::7}"
+          fi
+          echo "KIFIVE_VERSION_ARGS=-Pkifive.versionCode=$GITHUB_RUN_NUMBER $name_arg" >> "$GITHUB_ENV"
+      - name: Unit tests (with the real RTMW + YOLOX models), APKs, lint
         env:
           KIFIVE_MODEL_DIR: ${{ github.workspace }}/model-zips/rtmw-dw-l-m_simcc-cocktail14_270e-256x192_20231122
           KIFIVE_DET_MODEL: ${{ github.workspace }}/model-zips/yolox_tiny_8xb8-300e_humanart-6f3252f9/20230928/yolox_onnx/yolox_tiny_8xb8-300e_humanart-6f3252f9/end2end.onnx
-        run: ./gradlew --stacktrace :core:test :app:assembleDebug :app:lintDebug 2>&1 | tee gradle.log
+        # KIFIVE_VERSION_ARGS is unquoted on purpose: it holds two arguments without spaces.
+        run: >
+          ./gradlew --stacktrace $KIFIVE_VERSION_ARGS
+          :core:test :app:assembleDebug :app:assembleRelease :app:lintDebug
+          2>&1 | tee gradle.log
+      - name: Check and name the APKs
+        id: apks
+        run: |
+          set -o pipefail
+          ../.github/scripts/check_apk.sh app/build/outputs/apk/release/app-release.apk "$GITHUB_RUN_NUMBER" | tee check.log
+          ../.github/scripts/check_apk.sh app/build/outputs/apk/debug/app-debug.apk "$GITHUB_RUN_NUMBER" | tee -a check.log
+          version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["elements"][0]["versionName"])' \
+            app/build/outputs/apk/release/output-metadata.json)
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/kifive-capture-$version.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/kifive-capture-$version-debug.apk"
+          # R8 rewrites line numbers: retrace a release stack trace with this file.
+          gzip -9 -c app/build/outputs/mapping/release/mapping.txt > "dist/kifive-capture-$version-mapping.txt.gz"
+          {
+            echo "release-apk=kifive-capture-$version.apk"
+            echo "release-mapping=kifive-capture-$version-mapping.txt.gz"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Capture app $version (versionCode $GITHUB_RUN_NUMBER)"
+            echo
+            echo "Install \`kifive-capture-$version.apk\` from this run's artifacts (\`-debug.apk\`: the same app without R8)."
+            echo "Both are signed with the public kifive key and install over any earlier kifive APK from CI."
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Report failures
         if: failure()
-        run: python3 ../.github/scripts/ci_annotate.py --junit 'core/build/test-results/test/*.xml' --log sdk.log gradle.log --lines 80
+        run: python3 ../.github/scripts/ci_annotate.py --junit 'core/build/test-results/test/*.xml' --log sdk.log gradle.log check.log --lines 80
       - name: Upload test and lint reports
         if: always()
         uses: actions/upload-artifact@v7
@@ -173,12 +219,29 @@ jobs:
             android/core/build/test-results/
             android/app/build/reports/lint-results-debug.*
           retention-days: 14
+      # archive: false uploads each file as it is (a direct .apk download, not a zip); the
+      # artifact is named after the file.
+      - name: Upload the release APK
+        uses: actions/upload-artifact@v7
+        with:
+          path: android/dist/${{ steps.apks.outputs.release-apk }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
       - name: Upload the debug APK
         uses: actions/upload-artifact@v7
         with:
-          name: kifive-capture-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: android/dist/kifive-capture-*-debug.apk
+          archive: false
+          if-no-files-found: error
           retention-days: 14
+      - name: Upload the R8 mapping
+        uses: actions/upload-artifact@v7
+        with:
+          path: android/dist/${{ steps.apks.outputs.release-mapping }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
 
   unreal-core:
     name: Unreal plugin core (${{ matrix.name }})
@@ -208,3 +271,37 @@ jobs:
       - name: Report failures
         if: failure()
         run: python3 .github/scripts/ci_annotate.py --junit build/ctest-results.xml --log cxx.log --lines 80 || python .github/scripts/ci_annotate.py --junit build/ctest-results.xml --log cxx.log --lines 80
+
+  release:
+    name: GitHub release
+    # Only for a pushed tag v*, and only when every other job passed.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, hub, android, unreal-core]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.android.outputs.release-apk }}
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.android.outputs.release-mapping }}
+          path: dist
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l dist
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # A re-run, or a release written by hand before the tag was pushed: replace the files.
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            prerelease=()
+            [[ "$TAG" == *-* ]] && prerelease=(--prerelease)  # v1.2.0-beta.1
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "kifive $TAG" --generate-notes "${prerelease[@]}"
+          fi

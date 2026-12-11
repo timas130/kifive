@@ -15,3 +15,4 @@
 *.jpg binary
 *.onnx binary
 *.glb binary
+*.p12 binary

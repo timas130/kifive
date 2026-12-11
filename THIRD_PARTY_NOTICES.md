@@ -41,9 +41,11 @@ in public spaces for law enforcement, biometric categorisation by sensitive char
 social scoring) and high-risk uses (among them biometric identification) that it advises against,
 and contains export-control terms. The AAR also contains `NOTICE.txt` with the notices of
 open-source components inside the QNN libraries (for example LLVM / libc++, protobuf, TensorFlow,
-PyTorch, TVM, XNNPACK, pthreadpool, cpuinfo). This repository's build does **not** copy
-`LICENSE.pdf` or `NOTICE.txt` into the APK: keep both with any APK you distribute (they are in
-`qnn-runtime-2.53.0.aar` in the Gradle cache, `~/.gradle/caches/modules-2/files-2.1/com.qualcomm.qti/qnn-runtime/`).
+PyTorch, TVM, XNNPACK, pthreadpool, cpuinfo). The app's build copies both files from the AAR
+into every APK, as `assets/licenses/qnn-runtime/LICENSE.pdf` and `NOTICE.txt` (task
+`qnnRuntimeNotices` in `android/app/build.gradle.kts`; CI checks that they are there). CI
+publishes the APK (run artifacts on every run, GitHub releases for tags): that distributes the
+QNN libraries, always inside the app and never on their own.
 
 Test-only dependencies of `:core` are not in the APK: JUnit 6 (EPL-2.0) and the desktop
 `com.microsoft.onnxruntime:onnxruntime` 1.29.0 (MIT).
