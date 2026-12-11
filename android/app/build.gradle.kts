@@ -18,6 +18,9 @@ android {
             minorApiLevel = 2
         }
     }
+    // Pinned to what the README and CI install (sdkmanager "build-tools;37.0.0"); without it AGP
+    // uses its own default (36.0.0) and downloads that in the middle of the build.
+    buildToolsVersion = "37.0.0"
 
     defaultConfig {
         applicationId = "app.kifive.capture"
