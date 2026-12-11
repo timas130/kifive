@@ -38,6 +38,7 @@ __all__ = [
     "FLAG_PERSON",
     "FLAG_TS_REALTIME",
     "FLAG_ROTATED_CROP",
+    "FLAG_TS_CONVERTED",
     "PORT_UDP",
     "PORT_BEACON",
     "PORT_HTTP",
@@ -88,6 +89,7 @@ MESSAGE_NAMES: dict[int, str] = {
 FLAG_PERSON = 1 << 0        # a person was found (if 0, all confidences are 0)
 FLAG_TS_REALTIME = 1 << 1   # SENSOR_INFO_TIMESTAMP_SOURCE == REALTIME
 FLAG_ROTATED_CROP = 1 << 2  # model ran on a rotated crop (informational)
+FLAG_TS_CONVERTED = 1 << 3  # source UNKNOWN (uptime base): the phone converted it to elapsedRealtime
 
 # Ports (SPEC section 3)
 PORT_UDP = 39500
@@ -194,6 +196,10 @@ class FramePacket:
     @property
     def ts_realtime(self) -> bool:
         return bool(self.flags & FLAG_TS_REALTIME)
+
+    @property
+    def ts_converted(self) -> bool:
+        return bool(self.flags & FLAG_TS_CONVERTED)
 
     @property
     def num_kpts(self) -> int:

@@ -7,6 +7,7 @@ import math
 import time
 
 import numpy as np
+import pytest
 
 from kifive_hub import layouts as Lay
 from kifive_hub import protocol as P
@@ -154,16 +155,20 @@ def test_end_to_end_accuracy_and_adaptive_delay():
     print(f"step time: median {np.median(step_ms):.3f} ms, p95 {np.quantile(step_ms, 0.95):.3f} ms, max {step_ms.max():.3f} ms")
     assert errs.mean() < 0.02 and body.mean() < 0.02 and np.quantile(errs, 0.95) < 0.04
     assert np.median(rot) < 3.0 and np.quantile(rot, 0.95) < 8.0
-    # the delay adapts: ~p90(latency)+5 ms before the congestion, much larger after it
+    # the delay adapts: ~p90(latency) + 1 frame + 5 ms before the congestion, much larger after it
     times = np.array([t for t, _ in results])
     d = np.array(delays)
     before = d[(times > 3.0) & (times < 4.0)]
     after = d[times > 7.0]
     print(f"delay before {before.mean():.1f} ms, after {after.mean():.1f} ms")
     # arrival - capture = 10 ms (half exposure + half readout) + latency (+-25 % jitter), so
-    # p90 + 5 ms ~= 10 + 1.2 * 20 + 5 = 39 ms before and 10 + 1.2 * 60 + 5 = 87 ms after
-    assert 32.0 < before.mean() < 46.0
-    assert 78.0 < after.mean() < 96.0
+    # p90 + 16.7 + 5 ms ~= 10 + 1.2 * 20 + 21.7 = 55.7 ms before and 10 + 1.2 * 60 + 21.7 = 103.7 ms after
+    assert 49.0 < before.mean() < 63.0
+    assert 95.0 < after.mean() < 113.0
+    # with one frame interval in the delay every sample interpolates once the delay has settled
+    # (outside the second after the latency jump)
+    modes = [pc["sample"] for t, r in results if 1.5 < t < 4.0 or t > 5.0 for pc in r.per_camera.values()]
+    assert modes.count("interp") / len(modes) > 0.99
     # tracking keeps working after the latency jump
     late = [r for t, r in results if t > 7.0]
     assert np.mean([r.valid[:23].mean() for r in late]) > 0.95
@@ -265,3 +270,145 @@ def test_engine_none_until_calibrated_and_actions():
         out.close()
     eng.reset()
     assert eng.step(t + 20 * FRAME_NS) is None             # no data after reset
+
+
+# ------------------------------------------------------------------------------- phone health
+def _rest_views(cams):
+    gr, gp = H.pose_from_locals(Q.identity(64))
+    X = H.keypoints(Lay.COCO_WHOLEBODY, gr, gp)
+    return X, H.project(cams, X)
+
+
+def _pkt(did: str, kp: np.ndarray, seq: int = 0, layout_id: int = 1, size=(1280, 720)) -> P.FramePacket:
+    return P.FramePacket(device_id=did, frame_seq=seq, capture_ts_ns=0, exposure_ns=0, rolling_skew_ns=0,
+                         image_w=size[0], image_h=size[1], layout_id=layout_id, infer_time_ms=9.0,
+                         person_score=1.0, bbox=(0, 0, 1, 1), flags=P.FLAG_PERSON | P.FLAG_TS_REALTIME,
+                         kpts=np.asarray(kp, np.float32))
+
+
+def test_bad_time_uncalibrated_and_wrong_layout_phones_are_flagged_and_do_not_raise_the_delay():
+    """Three good phones (30 ms latency), one calibrated phone whose capture times are in another
+    time base (uptime, 2 h of deep sleep: SENSOR_INFO_TIMESTAMP_SOURCE UNKNOWN, not converted), one
+    uncalibrated phone on weak Wi-Fi (120 ms) and one phone running a Halpe-26 model."""
+    cams = H.make_cameras(4, step_deg=90.0)
+    eng = FusionEngine(EngineConfig(), H.make_calibration(cams), layout_id=1)
+    X, kp = _rest_views(cams)
+    good = [c.device_id for c in cams[:3]]
+    bad = cams[3].device_id
+    extra, halpe = "00000000000000ff", "00000000000000fe"
+    t0 = 1_000_000_000_000
+    res = None
+    for k in range(180):
+        tc = t0 + k * FRAME_NS
+        for i, did in enumerate(good):
+            assert eng.on_frame(_pkt(did, kp[i], k), tc, tc + 30_000_000)
+        assert not eng.on_frame(_pkt(bad, kp[3], k), tc - 7_200_000_000_000, tc + 30_000_000)
+        assert eng.on_frame(_pkt(extra, kp[0], k), tc, tc + 120_000_000)
+        assert not eng.on_frame(_pkt(halpe, np.zeros((26, 3)), k, layout_id=2), tc, tc + 30_000_000)
+        res = eng.step(tc + 40_000_000)
+    # the delay follows the contributing phones only: p90 30 ms + one frame + 5 ms margin
+    assert res is not None and res.delay_ns / 1e6 == pytest.approx(30.0 + 1000.0 / 60.0 + 5.0, abs=1.0)
+    assert np.nanmax(np.linalg.norm(res.joints_w[:23] - X[:23], axis=1)) < 0.01
+    assert res.per_camera[bad]["sample"] == "none" and not res.per_camera[bad]["used"]
+    ds = eng.device_stats()
+    assert set(ds) == set(good) | {bad, extra, halpe}
+    for did in good:
+        d = ds[did]
+        assert d["contributing"] and not d["uncalibrated"] and d["layout_ok"]
+        assert d["frames"] == 180 and d["bad_time"] == 0 and d["wrong_layout"] == 0
+        assert d["latency_p90_ms"] == pytest.approx(30.0) and d["fps"] == pytest.approx(60.0, rel=1e-3)
+    assert ds[bad]["bad_time"] == 180 and ds[bad]["bad_time_recent"] and not ds[bad]["contributing"]
+    assert ds[bad]["latency_p90_ms"] is None and not ds[bad]["uncalibrated"]
+    assert ds[extra]["uncalibrated"] and not ds[extra]["in_calibration"] and not ds[extra]["contributing"]
+    assert ds[extra]["latency_p90_ms"] == pytest.approx(120.0)
+    assert ds[halpe]["wrong_layout"] == 180 and ds[halpe]["layout_id"] == 2 and not ds[halpe]["layout_ok"]
+    assert not ds[halpe]["contributing"] and ds[halpe]["fps"] is None
+    assert eng.stats()["frames_bad_time"] == 180
+    # a resolution change makes a calibrated phone "uncalibrated" (needs calibration)
+    eng.on_frame(_pkt(good[0], kp[0], 999, size=(1920, 1080)), t0 + 180 * FRAME_NS, t0 + 180 * FRAME_NS + 30_000_000)
+    ds = eng.device_stats()
+    assert ds[good[0]]["uncalibrated"] and not ds[good[0]]["image_size_ok"] and not ds[good[0]]["contributing"]
+
+
+def test_clock_jump_does_not_block_a_phone():
+    """The hub PC sleeps (Linux / macOS monotonic clock stops) while the phones' elapsedRealtime
+    keeps counting: after wake-up every phone clock is 600 s ahead of the stale clock model. The
+    frames mapped into the future are dropped, the phone's buffer is reset with its clock model
+    (as the app does on a clock reset), and tracking resumes within 2 s."""
+    cams = H.make_cameras(3)
+    eng = FusionEngine(EngineConfig(), H.make_calibration(cams), layout_id=1)
+    _X, kp = _rest_views(cams)
+    ids = [c.device_id for c in cams]
+    offset = {did: 5_000_000_000_000 * (i + 1) for i, did in enumerate(ids)}
+    clocks = {did: ClockModel() for did in ids}
+    resets = {did: 0 for did in ids}
+
+    def pong(did, t_send):
+        ph = t_send + 1_000_000 + offset[did]
+        clocks[did].add_pong(t_send, ph, ph + 200_000, t_send + 2_200_000)
+
+    t0 = 1_000_000_000_000
+    for k in range(50):                                  # synced at 10 Hz before tracking
+        for did in ids:
+            pong(did, t0 - 5_000_000_000 + k * 100_000_000)
+    resume = t0 + 3_000_000_000
+    ping_every = 500_000_000
+    next_ping = t0
+    worst_future = -math.inf
+    modes_after = []
+    for k in range(int(6e9 / FRAME_NS)):
+        now = t0 + k * FRAME_NS
+        if now >= resume and offset[ids[0]] < 5_000_000_000_000 + 600_000_000_000:
+            for did in ids:                              # the hub slept for 600 s
+                offset[did] += 600_000_000_000
+            ping_every = 100_000_000                     # phones "came online" again: fast sync
+        if now >= next_ping:
+            for did in ids:
+                pong(did, now)
+                if clocks[did].resets != resets[did]:
+                    resets[did] = clocks[did].resets
+                    eng.reset_device(did)
+            next_ping = now + ping_every
+        tc = now - 30_000_000
+        for i, did in enumerate(ids):
+            if clocks[did].ready:
+                eng.on_frame(_pkt(did, kp[i], k), clocks[did].phone_to_hub(tc + offset[did]), now)
+            latest = eng.buffers.buffers[did].latest_ns
+            if latest is not None:
+                worst_future = max(worst_future, latest - now)
+        res = eng.step(now)
+        if now > resume + 2_000_000_000 and res is not None:
+            modes_after.extend(pc["sample"] for pc in res.per_camera.values())
+    assert worst_future <= 100_000_000
+    assert all(c.resets == 1 for c in clocks.values())
+    assert modes_after and all(m == "interp" for m in modes_after)
+    ds = eng.device_stats()
+    assert all(ds[did]["bad_time"] > 0 and ds[did]["contributing"] for did in ids)
+    assert eng.delay_ns / 1e6 < 60.0
+
+
+def test_pose_time_never_goes_back_when_the_fixed_delay_is_raised():
+    cams = H.make_cameras(3)
+    eng = FusionEngine(EngineConfig(), H.make_calibration(cams), layout_id=1)
+    _X, kp = _rest_views(cams)
+    t0 = 1_000_000_000_000
+    stamps = []
+    for k in range(300):
+        now = t0 + k * FRAME_NS
+        for i, c in enumerate(cams):
+            eng.on_frame(_pkt(c.device_id, kp[i], k), now - 30_000_000, now)
+        if k == 60:
+            assert eng.set_fixed_delay(1000.0) == 1000.0
+        if k == 250:
+            assert eng.set_fixed_delay(None) is None
+        res = eng.step(now)
+        if res is not None:
+            stamps.append(res.timestamp_ns)
+    assert len(stamps) > 250
+    assert np.all(np.diff(stamps) > 0)
+    for bad in (math.nan, math.inf):
+        with pytest.raises(ValueError):
+            eng.set_fixed_delay(bad)
+        with pytest.raises(ValueError):
+            eng.set_filter_strength(bad)
+    assert eng.set_fixed_delay(5000.0) == 1000.0

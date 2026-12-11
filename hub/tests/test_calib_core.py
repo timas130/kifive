@@ -44,10 +44,12 @@ from kifive_hub.calibration.refine import (
     refine_with_keypoints,
     triangulate_dlt_batch,
 )
-from kifive_hub.calibration.store import BoardConfig, Calibration
+from kifive_hub.calibration.store import BoardConfig, Calibration, CameraCalib
 from kifive_hub.calibration.world import (
+    WorldFrameError,
     fit_floor_plane,
     transform_calibration,
+    up_hint_from_upright,
     world_from_camera0,
     world_from_floor_board,
     world_from_floor_points,
@@ -379,6 +381,26 @@ def test_world_from_camera0_is_level_z_up():
     assert np.linalg.det(T[:3, :3]) == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("theta", [0.0, 90.0, 180.0, 270.0])
+def test_world_from_camera0_follows_the_upright_rotation(theta):
+    # a level phone whose raw image is turned by its upright rotation (portrait back camera: 90)
+    R, _ = S.look_at(np.array([0.0, -3.0, 1.5]), np.array([0.0, 0.0, 1.5]), roll_deg=-theta)
+    T = world_from_camera0(np.eye(4), 1.5, upright_deg=theta)
+    np.testing.assert_allclose(T[:3, :3] @ R @ [0, 0, 1.0], [0, 0, 1], atol=1e-12)      # true up -> +Z
+    np.testing.assert_allclose(T[:3, :3] @ [0, 0, 1.0], [0, 1, 0], atol=1e-12)          # optical axis -> +Y
+    assert np.linalg.det(T[:3, :3]) == pytest.approx(1.0)
+    # pitched phones on one side of the volume: "up" from their upright image axes is exact
+    cams = [CameraCalib(f"{i:016x}", "", (1280, 720), np.eye(3), np.zeros(5),
+                        *S.look_at(np.array([3 * math.sin(a), -3 * math.cos(a), 2.2]), np.zeros(3), roll_deg=-theta))
+            for i, a in enumerate(np.radians([-40.0, 0.0, 35.0]))]
+    up = up_hint_from_upright(cams, {c.device_id: theta for c in cams})
+    np.testing.assert_allclose(up, [0, 0, 1], atol=1e-9)
+    assert up_hint_from_upright(cams, {}) is None
+    # parallel phones: the mean upright "up" (tilted by the pitch, but on the right side)
+    up = up_hint_from_upright(cams[1:2] * 2, {cams[1].device_id: theta})
+    assert 30.0 < np.degrees(np.arccos(up[2])) < 40.0
+
+
 def test_floor_from_walking_feet():
     rng = np.random.default_rng(4)
     n = 3000
@@ -397,6 +419,11 @@ def test_floor_from_walking_feet():
     assert abs(np.mean(Pn[stance, 0])) < 0.1 and abs(np.mean(Pn[stance, 1])) < 0.1
     assert np.linalg.det(T[:3, :3]) == pytest.approx(1.0)
     np.testing.assert_allclose(np.linalg.norm(Pn[1] - Pn[0]), np.linalg.norm(P[1] - P[0]), rtol=1e-9)   # scale kept
+    # a fit that explains few points (no floor in the data, or a wrong "up") is an error, not a world
+    with pytest.raises(WorldFrameError, match="foot points"):
+        fit_floor_plane(rng.uniform(-1, 1, (900, 3)))
+    with pytest.raises(WorldFrameError):
+        fit_floor_plane(P_old, T_true[:3, :3] @ [1.0, 0, 0])
 
 
 def test_transform_calibration_preserves_projections():

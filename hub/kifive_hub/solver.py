@@ -16,8 +16,9 @@ bone                      d (from -> to)             h (secondary hints, in orde
 ========================  =========================  ==============================================
 pelvis                    hip_mid -> shoulder_mid    left_hip - right_hip
 spine_05 (chest)          hip_mid -> shoulder_mid    left_shoulder - right_shoulder
-head                      mouth -> eye_mid           left_ear - right_ear; left_eye - right_eye
-                          (alts: nose -> eye_mid, Halpe neck -> head top)
+head                      nose base -> eye_mid       left_ear - right_ear; left_eye - right_eye
+                          (nose base = mean of face_31..35, rigid with the skull: the lips move
+                          with the jaw and expressions; alts: nose -> eye_mid, Halpe neck -> head top)
 clavicle_X                chest-frame direction to the shoulder, limited to 25 deg from rest;
                           swing only (twist follows the chest: the chest lateral axis is parallel
                           to the clavicle and cannot define its twist)
@@ -52,15 +53,21 @@ proportions mode ("actor" mode streams the actor's bone lengths instead).
 
 Foot contact: a foot is in contact when its ankle is below ``contact_height`` (+ the difference
 between the actor's and the skeleton's standing ankle height) and slower than ``contact_speed``,
-with hysteresis. While in contact the ankle target is locked at its touchdown position (blending
-out over ``contact_blend_s`` after release); the thigh and calf are re-solved with analytic
-two-bone IK in the plane of hip, knee and target, and the pelvis is lowered if needed so the leg
-can reach.
+with hysteresis. The ankle speed is the displacement over the last ``contact_speed_window_s``
+divided by that time, so keypoint jitter and the output rate barely affect it. While in contact the
+ankle target is locked at its touchdown position; contact is released when the ankle rises above the
+threshold + ``contact_release_margin``, moves faster than ``contact_release_speed``, or slides more
+than ``contact_release_dist`` horizontally from the lock. After a release the IK correction at that
+moment (lock - observed ankle) fades out over ``contact_blend_s``, so the target follows the moving
+foot instead of lagging behind it; contact does not re-engage before that blend has finished. The
+thigh and calf are re-solved with analytic two-bone IK in the plane of hip, knee and target, and the
+pelvis is lowered if needed so the leg can reach.
 """
 
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -91,10 +98,11 @@ class SolverConfig:
     contact_speed: float = 0.25             # m/s
     contact_release_margin: float = 0.03    # m above contact_height to release
     contact_release_speed: float = 0.5      # m/s to release
+    contact_release_dist: float = 0.05      # m of horizontal slide from the lock to release
     contact_blend_s: float = 0.15
     actor_ankle_height: float | None = None # standing ankle height of the actor (None = skeleton's)
     max_pelvis_drop: float = 0.15           # m
-    speed_smoothing: float = 0.5            # EMA factor for the ankle speed
+    contact_speed_window_s: float = 0.12    # ankle speed = displacement over this time
 
 
 @dataclass
@@ -390,7 +398,7 @@ class PoseSolver:
         hip_mid = pts.virtual("hip_mid", ["left_hip", "right_hip"])
         sh_mid = pts.virtual("shoulder_mid", ["left_shoulder", "right_shoulder"])
         eye_mid = pts.virtual("eye_mid", ["left_eye", "right_eye"])
-        mouth = pts.virtual("mouth", ["face_51", "face_57", "face_62", "face_66"])
+        nose_base = pts.virtual("nose_base", ["face_31", "face_32", "face_33", "face_34", "face_35"])
         self.i_hip_mid, self.i_sh_mid = hip_mid, sh_mid
         wrist = {s: pts.virtual(f"wrist_{s}", [f"{side}_wrist", f"{side}_hand_0"], mode="any")
                  for s, side in (("l", "left"), ("r", "right"))}
@@ -428,7 +436,7 @@ class PoseSolver:
         # head
         ears = pts_hint(P("right_ear"), P("left_ear"))
         eyes = pts_hint(P("right_eye"), P("left_eye"))
-        add(stage1, "head", mouth, eye_mid, [ears, eyes])
+        add(stage1, "head", nose_base, eye_mid, [ears, eyes])
         add(stage1, "head", P("nose"), eye_mid, [ears, eyes])
         add(stage1, "head", P("neck"), P("head"), [ears, eyes])
 
@@ -553,8 +561,8 @@ class PoseSolver:
         self.contact = [False, False]
         self.lock_target = [None, None]
         self.release_t = [None, None]
-        self.prev_ankle = [None, None]
-        self.prev_t = None
+        self.release_offset = [None, None]                   # lock - foot at release, fading out
+        self.ankle_hist: list[deque] = [deque(), deque()]    # (t_ns, ankle) over the speed window
         self.ankle_speed = [0.0, 0.0]
 
     # ------------------------------------------------------------------ helpers
@@ -756,52 +764,62 @@ class PoseSolver:
             observed[b] = True
 
     # ------------------------------------------------------------------ contact + IK
+    def _ankle_speed(self, li: int, t_ns: int, p: np.ndarray) -> float:
+        """Ankle speed (m/s) from the displacement over the last ``contact_speed_window_s``; kept
+        unchanged until the history spans half the window."""
+        win_ns = int(self.cfg.contact_speed_window_s * 1e9)
+        hist = self.ankle_hist[li]
+        if hist and t_ns <= hist[-1][0]:
+            hist.clear()
+        hist.append((t_ns, p.copy()))
+        while len(hist) > 2 and t_ns - hist[1][0] >= win_ns:
+            hist.popleft()
+        t_old, p_old = hist[0]
+        span = t_ns - t_old
+        if span > 0 and 2 * span >= win_ns:
+            self.ankle_speed[li] = float(np.linalg.norm(p - p_old) / (span / 1e9))
+        return self.ankle_speed[li]
+
     def _contacts_and_ik(self, t_ns: int, joints: np.ndarray, valid: np.ndarray, floor_z: float,
                          Gf: np.ndarray, Pf: np.ndarray, offsets: np.ndarray) -> tuple[bool, bool]:
         """Foot contact state machine and, for constrained legs, pelvis drop + two-bone IK.
         Updates ``Gf`` / ``Pf`` / ``offsets`` (pelvis) in place; returns the contact flags."""
         cfg = self.cfg
-        dt = None if self.prev_t is None else (t_ns - self.prev_t) / 1e9
-        self.prev_t = t_ns
         ankle_rest = float(S.REST_POS_W[S.BONE_INDEX["foot_l"], 2])
         actor_ankle = cfg.actor_ankle_height if cfg.actor_ankle_height is not None else ankle_rest
         thr = cfg.contact_height + (actor_ankle - ankle_rest)
-        weights = [0.0, 0.0]
         targets: list[np.ndarray | None] = [None, None]
         for li, (_thigh, _calf, foot, _ball, ank) in enumerate(self.legs):
             if ank is None or not valid[ank]:
-                self.prev_ankle[li] = None
+                self.ankle_hist[li].clear()
                 self.contact[li] = False
                 self.lock_target[li] = None
                 self.release_t[li] = None
+                self.release_offset[li] = None
                 continue
             p = joints[ank]
-            if self.prev_ankle[li] is not None and dt and dt > 0:
-                sp = float(np.linalg.norm(p - self.prev_ankle[li]) / dt)
-                a = cfg.speed_smoothing
-                self.ankle_speed[li] = a * sp + (1 - a) * self.ankle_speed[li]
-            self.prev_ankle[li] = p.copy()
+            sp = self._ankle_speed(li, t_ns, p)
             h = float(p[2] - floor_z)
-            sp = self.ankle_speed[li]
             if self.contact[li]:
-                if h > thr + cfg.contact_release_margin or sp > cfg.contact_release_speed:
+                slide = float(np.linalg.norm((Pf[foot] - self.lock_target[li])[:2]))
+                if (h > thr + cfg.contact_release_margin or sp > cfg.contact_release_speed
+                        or slide > cfg.contact_release_dist):
                     self.contact[li] = False
                     self.release_t[li] = t_ns
-            elif h < thr and sp < cfg.contact_speed:
+                    self.release_offset[li] = self.lock_target[li] - Pf[foot]
+                    self.lock_target[li] = None
+            elif h < thr and sp < cfg.contact_speed and self.release_t[li] is None:
                 self.contact[li] = True
                 self.lock_target[li] = Pf[foot].copy()
-                self.release_t[li] = None
             if self.contact[li]:
-                weights[li] = 1.0
                 targets[li] = self.lock_target[li]
-            elif self.release_t[li] is not None and self.lock_target[li] is not None:
+            elif self.release_t[li] is not None:
                 w = 1.0 - (t_ns - self.release_t[li]) / (cfg.contact_blend_s * 1e9)
                 if w > 0:
-                    weights[li] = w
-                    targets[li] = (1.0 - w) * Pf[foot] + w * self.lock_target[li]
+                    targets[li] = Pf[foot] + w * self.release_offset[li]
                 else:
-                    self.lock_target[li] = None
                     self.release_t[li] = None
+                    self.release_offset[li] = None
         contacts = (bool(self.contact[0]), bool(self.contact[1]))
         if not cfg.foot_ik or not any(t is not None for t in targets):
             return contacts

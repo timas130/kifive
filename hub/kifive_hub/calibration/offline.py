@@ -4,17 +4,22 @@ Folder layout (what :class:`CalibrationSession` writes when given ``record_dir``
 
     <frames>/
       board.json                         optional BoardConfig (cols, rows, square_m, marker_m, dictionary)
-      cameras.json                       optional {device_id: {"name", "intrinsics_hint", "distortion_hint"}}
+      cameras.json                       optional {device_id: {"name", "intrinsics_hint", "distortion_hint",
+                                                               "upright_deg"}}
       intrinsics/<device_id>/<t>.jpg     per-phone intrinsics views
-      extrinsics/<device_id>/<t>.jpg     synchronised room-scale views (grouped by <t>)
+      extrinsics/<device_id>/<t>.jpg     synchronised room-scale views (grouped by <t>, and by the
+                                         upload slot when the name is slot<k>_<t>.jpg)
       floor/<device_id>/<t>.jpg          board lying on the floor
 
 ``<t>`` is the frame's effective capture time in hub nanoseconds: the last integer in the file
-name stem (``123456789.jpg``, ``frame_000012_123456789.jpg``). A flat layout
+name stem (``123456789.jpg``, ``frame_000012_123456789.jpg``, ``slot4711_123456789.jpg``). A
+stem starting with ``slot<k>_`` also gives the upload slot ``k`` (``X-KF-Slot``). A flat layout
 ``<frames>/<device_id>/<t>.jpg`` (no step folders) is also accepted; those frames are used for
 both intrinsics and extrinsics. ``.jpg``, ``.jpeg`` and ``.png`` files are read.
 
-The frames are fed through the same :class:`CalibrationSession` code path as live uploads.
+The frames are fed through the same :class:`CalibrationSession` code path as live uploads; the
+world frame comes from the floor frames (or is the provisional camera-0 frame), never from the
+``initial`` calibration, which only provides intrinsics.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ __all__ = ["FrameFile", "scan_frames_dir", "calibrate_frames_dir", "build_arg_pa
 _STEP_DIRS = ("intrinsics", "extrinsics", "floor")
 _IMAGE_EXT = {".jpg", ".jpeg", ".png"}
 _DEVICE_RE = re.compile(r"^[0-9a-fA-F]{1,16}$|^[A-Za-z0-9_.-]+$")
+_SLOT_RE = re.compile(r"^slot(-?\d+)_")
 
 
 @dataclass(frozen=True)
@@ -45,11 +51,17 @@ class FrameFile:
     device_id: str
     t_hub_ns: int
     path: Path
+    slot: int | None = None
 
 
 def _timestamp(stem: str) -> int | None:
     nums = re.findall(r"\d+", stem)
     return int(nums[-1]) if nums else None
+
+
+def _slot(stem: str) -> int | None:
+    m = _SLOT_RE.match(stem)
+    return int(m.group(1)) if m else None
 
 
 def _scan_device_dirs(root: Path, step: str) -> list[FrameFile]:
@@ -61,7 +73,7 @@ def _scan_device_dirs(root: Path, step: str) -> list[FrameFile]:
             if f.suffix.lower() in _IMAGE_EXT and f.is_file():
                 t = _timestamp(f.stem)
                 if t is not None:
-                    out.append(FrameFile(step, ddir.name.lower(), t, f))
+                    out.append(FrameFile(step, ddir.name.lower(), t, f, _slot(f.stem)))
     return out
 
 
@@ -117,7 +129,8 @@ def calibrate_frames_dir(frames_dir: str | Path, board: BoardConfig | None = Non
             for f in step_files:
                 cm = cams_meta.get(f.device_id, {}) or {}
                 session.add_frame(f.device_id, f.t_hub_ns, f.path.read_bytes(), None, cm.get("intrinsics_hint"),
-                                  name=cm.get("name"), distortion_hint=cm.get("distortion_hint"))
+                                  name=cm.get("name"), distortion_hint=cm.get("distortion_hint"), slot=f.slot,
+                                  upright_deg=cm.get("upright_deg"))
             session.flush()
         session.set_step("idle")
         st = session.status()
@@ -139,7 +152,8 @@ def calibrate_frames_dir(frames_dir: str | Path, board: BoardConfig | None = Non
         for did, r in report["intrinsics"]["cameras"].items():
             say(f"intrinsics {did}: " + (f"rms {r['rms_px']:.3f} px, {r['views_used']} views, fx {r['fx']:.1f}"
                                          if "error" not in r else f"FAILED: {r['error']}"))
-        report["extrinsics"] = session.compute_extrinsics(ref_device=ref_device, refine_intrinsics=refine_intrinsics)
+        report["extrinsics"] = session.compute_extrinsics(ref_device=ref_device, refine_intrinsics=refine_intrinsics,
+                                                          merge=False)
         if not report["extrinsics"].get("ok"):
             raise RuntimeError(f"extrinsic calibration failed: {report['extrinsics'].get('error')}")
         say(f"extrinsics: rms {report['extrinsics']['rms_px']:.3f} px over {report['extrinsics']['groups_used']} groups")

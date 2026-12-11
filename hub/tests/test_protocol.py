@@ -191,3 +191,17 @@ def test_device_id_helpers():
     assert P.device_id_from_int(1) == "0000000000000001"
     with pytest.raises(ValueError):
         P.device_id_to_int("1" * 17)
+
+
+def test_frame_flag_bits():
+    """SPEC 4.2 FRAME flags: bit0 PERSON, bit1 TS_REALTIME, bit2 ROTATED_CROP, bit3 TS_CONVERTED
+    (timestamp source UNKNOWN, converted by the phone to the elapsedRealtime base)."""
+    assert (P.FLAG_PERSON, P.FLAG_TS_REALTIME, P.FLAG_ROTATED_CROP, P.FLAG_TS_CONVERTED) == (1, 2, 4, 8)
+    for flags, realtime, converted in ((P.FLAG_PERSON | P.FLAG_TS_CONVERTED, False, True),
+                                       (P.FLAG_PERSON | P.FLAG_TS_REALTIME, True, False)):
+        pkt = P.FramePacket(device_id="9f3c2a1b7d4e5f60", frame_seq=1, capture_ts_ns=123, exposure_ns=0,
+                            rolling_skew_ns=0, image_w=1280, image_h=720, layout_id=2, infer_time_ms=1.0,
+                            person_score=0.5, bbox=(0, 0, 1, 1), flags=flags, kpts=np.zeros((26, 3)))
+        back = P.decode(P.encode_frame(pkt))
+        assert back.flags == flags and back.has_person
+        assert back.ts_realtime is realtime and back.ts_converted is converted

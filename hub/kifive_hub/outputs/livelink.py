@@ -10,20 +10,24 @@ prefix (u16 for the subject name, u8 for bone / curve names) and no terminator.
 
 Coordinate conversion (SPEC 2.1) ``W -> U``: ``p_U = 100 (x, -y, z)``; quaternion
 ``(w, x, y, z)_W -> (w, -x, y, -z)_U``, sent as ``x, y, z, w``.
+
+The target host may be a name: it is resolved off the sending thread (:class:`~.target.UdpTarget`),
+never per packet.
 """
 
 from __future__ import annotations
 
 import socket
 import struct
-import time
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from ..clock import now_s as hub_now_s
 from ..skeleton import BONES, CURVE_NAMES, FACE_CURVE_NAMES, PARENTS
+from .target import UdpTarget
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..engine import PoseResult
@@ -177,12 +181,16 @@ def pose_to_ue_transforms(pose: "PoseResult") -> np.ndarray:
 
 
 class LiveLinkOutput:
-    """Sends the ``KiFive`` (Animation) and ``KiFive_Face`` (Basic) subjects over UDP."""
+    """Sends the ``KiFive`` (Animation) and ``KiFive_Face`` (Basic) subjects over UDP.
+
+    ``sockaddr``: the already resolved ``(ip, port)`` of a host name (else it is resolved in the
+    background; packets are dropped until it is); ``resolver``: see :class:`~.target.UdpTarget`."""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 39600, subject: str = "KiFive",
                  face_subject: str | None = "KiFive_Face", static_interval_s: float = 1.0,
-                 sock: socket.socket | None = None) -> None:
-        self.addr = (host, int(port))
+                 sock: socket.socket | None = None, sockaddr: tuple[str, int] | None = None,
+                 resolver: Callable[[str, int], str] | None = None) -> None:
+        self.target = UdpTarget(host, port, sockaddr=sockaddr, resolver=resolver)
         self.subject = subject
         self.face_subject = face_subject
         self.static_interval_s = float(static_interval_s)
@@ -201,9 +209,14 @@ class LiveLinkOutput:
         self.errors = 0
         self.last_error: str | None = None
 
-    def _send(self, data: bytes) -> None:
+    @property
+    def addr(self) -> tuple[str, int]:
+        """The configured ``(host, port)``."""
+        return self.target.addr
+
+    def _send(self, data: bytes, sa: tuple[str, int]) -> None:
         try:
-            self.sock.sendto(data, self.addr)
+            self.sock.sendto(data, sa)
             self.packets_sent += 1
         except (BlockingIOError, InterruptedError):
             self.errors += 1
@@ -213,7 +226,7 @@ class LiveLinkOutput:
 
     def packets(self, pose: "PoseResult", now_s: float | None = None) -> list[bytes]:
         """The datagrams :meth:`send` would send for ``pose`` (STATIC first when due)."""
-        now = time.monotonic() if now_s is None else float(now_s)
+        now = hub_now_s() if now_s is None else float(now_s)
         out: list[bytes] = []
         if now - self._last_static >= self.static_interval_s:
             out.append(self._static_body)
@@ -233,15 +246,21 @@ class LiveLinkOutput:
 
     def send(self, pose: "PoseResult") -> None:
         """Send one pose (and the STATIC packets every ``static_interval_s``)."""
+        sa = self.target.sockaddr
+        if sa is None:                # host name not resolved (yet): never resolve per packet
+            self.errors += 1
+            self.last_error = self.target.error or f"resolving {self.target.host!r}"
+            return
         for pkt in self.packets(pose):
-            self._send(pkt)
+            self._send(pkt, sa)
 
     def force_static(self) -> None:
         """Re-send STATIC with the next frame (e.g. after Unreal restarted)."""
         self._last_static = -1e18
 
-    def set_target(self, host: str, port: int) -> None:
-        self.addr = (host, int(port))
+    def set_target(self, host: str, port: int, sockaddr: tuple[str, int] | None = None) -> None:
+        """Change the destination (``sockaddr``: the resolved address of a host name, if known)."""
+        self.target.set(host, port, sockaddr)
         self.force_static()
 
     def close(self) -> None:
@@ -252,6 +271,6 @@ class LiveLinkOutput:
                 pass
 
     def stats(self) -> dict:
-        return {"target": f"{self.addr[0]}:{self.addr[1]}", "subject": self.subject,
+        return {**self.target.stats(), "subject": self.subject,
                 "face_subject": self.face_subject, "packets": self.packets_sent, "errors": self.errors,
                 "last_error": self.last_error, "static_id": self._static_id}

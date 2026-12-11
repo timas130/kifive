@@ -12,19 +12,24 @@ Bone values use the normalised-rig convention: the rotation is the local rotatio
 ``Hips`` which carries the world position. Everything is converted to Unity's frame
 (left-handed, +Y up, avatar faces +Z, +X = avatar's right) with SPEC 2.1:
 ``p_Y = (-x, z, -y)``, ``(w, x, y, z)_W -> (w, x, -z, y)_Y``.
+
+The target host may be a name: it is resolved off the sending thread (:class:`~.target.UdpTarget`),
+never per packet.
 """
 
 from __future__ import annotations
 
 import socket
-import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .. import quat as Q
+from ..clock import now_s
 from ..skeleton import BONE_INDEX, BONES, FACE_CURVE_NAMES, NUM_BONES, PARENTS, REST_OFFSETS
 from .osc import osc_message, pack_bundles
+from .target import UdpTarget
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..engine import PoseResult
@@ -131,12 +136,16 @@ def _rest_globals(local_pos: np.ndarray) -> np.ndarray:
 
 
 class VmcOutput:
-    """VMC Performer: sends one frame per :meth:`send`."""
+    """VMC Performer: sends one frame per :meth:`send`.
+
+    ``sockaddr``: the already resolved ``(ip, port)`` of a host name (else it is resolved in the
+    background; packets are dropped until it is); ``resolver``: see :class:`~.target.UdpTarget`."""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 39539, max_bytes: int = 1400,
                  send_upper_chest: bool = True, vrm0: bool = True, perfect_sync: bool = False,
-                 sock: socket.socket | None = None) -> None:
-        self.addr = (host, int(port))
+                 sock: socket.socket | None = None, sockaddr: tuple[str, int] | None = None,
+                 resolver: Callable[[str, int], str] | None = None) -> None:
+        self.target = UdpTarget(host, port, sockaddr=sockaddr, resolver=resolver)
         self.max_bytes = int(max_bytes)
         self.send_upper_chest = bool(send_upper_chest)
         self.vrm0 = bool(vrm0)
@@ -144,7 +153,7 @@ class VmcOutput:
         self._own_sock = sock is None
         self.sock = sock or socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setblocking(False)
-        self._t0 = time.monotonic()
+        self._t0 = now_s()
         self.packets_sent = 0
         self.errors = 0
         self.last_error: str | None = None
@@ -193,17 +202,27 @@ class VmcOutput:
             msgs.append(osc_message("/VMC/Ext/Blend/Val", n, float(v)))
         msgs.append(osc_message("/VMC/Ext/Blend/Apply"))
         msgs.append(osc_message("/VMC/Ext/OK", 1))
-        t = (time.monotonic() - self._t0) if t_s is None else float(t_s)
+        t = (now_s() - self._t0) if t_s is None else float(t_s)
         msgs.append(osc_message("/VMC/Ext/T", float(t)))
         return msgs
 
     def packets(self, pose: "PoseResult", t_s: float | None = None) -> list[bytes]:
         return pack_bundles(self.messages(pose, t_s), self.max_bytes)
 
+    @property
+    def addr(self) -> tuple[str, int]:
+        """The configured ``(host, port)``."""
+        return self.target.addr
+
     def send(self, pose: "PoseResult") -> None:
+        sa = self.target.sockaddr
+        if sa is None:                # host name not resolved (yet): never resolve per packet
+            self.errors += 1
+            self.last_error = self.target.error or f"resolving {self.target.host!r}"
+            return
         for pkt in self.packets(pose):
             try:
-                self.sock.sendto(pkt, self.addr)
+                self.sock.sendto(pkt, sa)
                 self.packets_sent += 1
             except (BlockingIOError, InterruptedError):
                 self.errors += 1
@@ -211,8 +230,9 @@ class VmcOutput:
                 self.errors += 1
                 self.last_error = str(e)
 
-    def set_target(self, host: str, port: int) -> None:
-        self.addr = (host, int(port))
+    def set_target(self, host: str, port: int, sockaddr: tuple[str, int] | None = None) -> None:
+        """Change the destination (``sockaddr``: the resolved address of a host name, if known)."""
+        self.target.set(host, port, sockaddr)
 
     def close(self) -> None:
         if self._own_sock:
@@ -222,5 +242,5 @@ class VmcOutput:
                 pass
 
     def stats(self) -> dict:
-        return {"target": f"{self.addr[0]}:{self.addr[1]}", "packets": self.packets_sent,
+        return {**self.target.stats(), "packets": self.packets_sent,
                 "errors": self.errors, "last_error": self.last_error, "bones": len(self._names)}

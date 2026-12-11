@@ -3,6 +3,11 @@
 ``FusionEngine`` is pure (no IO, no clocks of its own): the app calls :meth:`FusionEngine.on_frame`
 for every decoded FRAME (with the capture time already mapped to hub time by the phone's
 ``ClockModel``) and :meth:`FusionEngine.step` at the output rate with the current hub time.
+
+Frames with an impossible capture time (``t_capture > t_recv + 100 ms`` or ``< t_recv - 1 s``: wrong
+phone time base, stale clock model) are dropped and counted per phone (``bad_time``). Only the
+*contributing* phones (in the calibration with a matching image size, sending the hub's layout and
+not stale) set the adaptive delay. :meth:`FusionEngine.device_stats` reports this per phone.
 """
 
 from __future__ import annotations
@@ -24,6 +29,15 @@ from .solver import PoseSolver, SolverConfig
 from .triangulation import TriangulationConfig, Triangulator
 
 __all__ = ["EngineConfig", "PoseResult", "FusionEngine"]
+
+
+@dataclass
+class _DeviceCounters:
+    """Per-phone FRAME counters kept by the engine."""
+
+    frames: int = 0                 # every FRAME passed to on_frame
+    wrong_layout: int = 0           # FRAMEs whose layout differs from the engine's
+    layout_id: int | None = None    # layout of the latest FRAME
 
 
 @dataclass
@@ -186,8 +200,11 @@ class FusionEngine:
         self.calibration: Calibration | None = None
         self.triangulator: Triangulator | None = None
         self._image_size: dict[str, tuple[int, int]] = {}
+        self._devices: dict[str, _DeviceCounters] = {}
         self._frames_wrong_layout = 0
         self._frames_total = 0
+        self._now_ns: int | None = None
+        self._last_T: int | None = None
         self._last_conf = np.zeros(K)
         self._last_result: PoseResult | None = None
         self._steps = 0
@@ -216,7 +233,14 @@ class FusionEngine:
         return mc, beta
 
     def set_calibration(self, calibration: Calibration | None) -> None:
-        """Install (or remove) the calibration; rebuilds the triangulator."""
+        """Install (or remove) the calibration; rebuilds the triangulator.
+
+        A new calibration may re-express the world (floor step, refine, load), so the filter and
+        the solver's motion state (contact locks, previous ankle positions, previous frames), which
+        live in world coordinates, start over. Proportions and face ranges are kept."""
+        self.filter.reset()
+        self.solver.reset()
+        self._last_conf[:] = 0.0
         self.calibration = calibration
         if calibration is None or len(calibration.cameras) < 2:
             self.triangulator = None
@@ -244,17 +268,20 @@ class FusionEngine:
     def set_fixed_delay(self, delay_ms: float | None) -> float | None:
         """``None`` = adaptive delay within the configured [min, max]; a number = fixed delay in
         ms (clamped to [0, 1000]). Non-finite values raise ``ValueError``. Returns the applied
-        value."""
+        value. The delay moves to the new value at a limited rate, so the pose time never goes
+        backwards."""
         d = self.buffers.delay
         c = self.cfg
         if delay_ms is None:
             d.min_ns, d.max_ns = float(c.delay_min_ms) * 1e6, float(c.delay_max_ms) * 1e6
+            d.target_ns = float(np.clip(d.target_ns, d.min_ns, d.max_ns))
             return None
         v = float(delay_ms)
         if not math.isfinite(v):
             raise ValueError(f"delay must be finite, got {delay_ms!r}")
         v = float(np.clip(v, 0.0, 1000.0))
         d.min_ns = d.max_ns = v * 1e6
+        d.target_ns = d.min_ns
         return v
 
     def set_proportions_mode(self, mode: str) -> None:
@@ -269,24 +296,37 @@ class FusionEngine:
         plus the sample info; used by the calibration refinement collectors."""
         return self.buffers.sample(device_id, int(t_hub_ns))
 
+    def reset_device(self, device_id: str) -> None:
+        """Forget one phone's buffered frames and latency window. Call it when the phone's clock
+        model was reset (clock jump): frames mapped with the old model must not mix with new ones."""
+        self.buffers.reset_device(device_id)
+
     @property
     def delay_ns(self) -> int:
         return int(round(self.buffers.delay.delay_ns))
 
     # ------------------------------------------------------------------ input
-    def on_frame(self, pkt: FramePacket, t_capture_hub_ns: int, t_recv_hub_ns: int) -> None:
-        """Buffer one FRAME. ``t_capture_hub_ns`` = effective capture time mapped to hub time."""
+    def on_frame(self, pkt: FramePacket, t_capture_hub_ns: int, t_recv_hub_ns: int) -> bool:
+        """Buffer one FRAME. ``t_capture_hub_ns`` = effective capture time mapped to hub time,
+        ``t_recv_hub_ns`` = its arrival. Returns ``True`` if the frame was buffered (``False``:
+        wrong layout, or an impossible capture time, counted as ``bad_time``)."""
         self._frames_total += 1
+        dev = self._devices.get(pkt.device_id)
+        if dev is None:
+            dev = self._devices[pkt.device_id] = _DeviceCounters()
+        dev.frames += 1
+        dev.layout_id = int(pkt.layout_id)
         if pkt.layout_id != self.layout.id or pkt.kpts.shape[0] != self.layout.num_kpts:
             self._frames_wrong_layout += 1
-            return
+            dev.wrong_layout += 1
+            return False
         kpts = pkt.kpts
         if not pkt.has_person:
             kpts = np.array(kpts, dtype=np.float32, copy=True)
             kpts[:, 2] = 0.0
         size = (int(pkt.image_w), int(pkt.image_h))
         self._image_size[pkt.device_id] = size
-        self.buffers.push(pkt.device_id, int(t_capture_hub_ns), kpts, int(t_recv_hub_ns), size)
+        return self.buffers.push(pkt.device_id, int(t_capture_hub_ns), kpts, int(t_recv_hub_ns), size)
 
     # ------------------------------------------------------------------ actions
     def capture_proportions(self) -> None:
@@ -308,14 +348,39 @@ class FusionEngine:
             self.triangulator.reset()
         self._last_conf[:] = 0.0
         self._last_result = None
+        self._last_T = None
 
     # ------------------------------------------------------------------ tick
+    def _contributing(self, now_ns: int) -> list[str]:
+        """Phones that can contribute to the pose: in the calibration with a matching image size,
+        latest FRAME in the engine's layout, a usable frame within the stale time."""
+        if self.triangulator is None:
+            return []
+        out = []
+        for cam in self.calibration.cameras:
+            did = cam.device_id
+            dev = self._devices.get(did)
+            if dev is None or dev.layout_id != self.layout.id:
+                continue
+            sz = self._image_size.get(did)
+            if sz is not None and not cam.matches_image_size(*sz):
+                continue
+            if self.buffers.is_fresh(did, now_ns):
+                out.append(did)
+        return out
+
     def step(self, now_ns: int) -> PoseResult | None:
-        """Produce the pose at ``T = now - delay``; ``None`` until calibrated and >= 2 views."""
+        """Produce the pose at ``T = now - delay``; ``None`` until calibrated and >= 2 views.
+        ``T`` increases strictly from step to step."""
         t_start = time.perf_counter()
         now_ns = int(now_ns)
-        delay = self.buffers.update_delay(now_ns)
+        self._now_ns = now_ns
+        delay = self.buffers.update_delay(now_ns, self._contributing(now_ns))
         T = now_ns - delay
+        if self._last_T is not None and T <= self._last_T:
+            T = self._last_T + 1
+            delay = now_ns - T
+        self._last_T = T
         tri_obj = self.triangulator
         if tri_obj is None:
             return None
@@ -418,6 +483,53 @@ class FusionEngine:
         return res
 
     # ------------------------------------------------------------------ stats
+    def device_stats(self, now_ns: int | None = None) -> dict[str, dict]:
+        """Per-phone health for the dashboard, for every phone that sent a FRAME.
+
+        Keys: ``frames`` (FRAMEs received), ``wrong_layout`` (FRAMEs in another layout than the
+        hub's), ``layout_id`` (of the latest FRAME), ``layout_ok``, ``bad_time`` (FRAMEs dropped for
+        an impossible capture time), ``bad_time_recent`` (one within the stale time),
+        ``uncalibrated`` (not in the calibration, or its image size changed), ``in_calibration``,
+        ``image_size``, ``image_size_ok``, ``latency_p90_ms``, ``delay_need_ms`` (p90 latency + one
+        frame interval), ``fps`` (``None`` before 3 buffered frames), ``age_ms`` (since the latest
+        buffered frame), ``contributing`` (sets the delay and is sampled by the fusion).
+        ``now_ns`` defaults to the time of the latest :meth:`step`."""
+        now = self._now_ns if now_ns is None else int(now_ns)
+        sb = self.buffers
+        if now is None:
+            now = max((b.last_recv_ns for b in sb.buffers.values()), default=0)
+        contributing = set(self._contributing(now))
+        cams = {} if self.calibration is None else {c.device_id: c for c in self.calibration.cameras}
+        out: dict[str, dict] = {}
+        for did in sorted(set(self._devices) | set(sb.buffers)):
+            dev = self._devices.get(did) or _DeviceCounters()
+            buf = sb.buffers.get(did)
+            cam = cams.get(did)
+            size = self._image_size.get(did)
+            size_ok = cam is not None and (size is None or cam.matches_image_size(*size))
+            p = None if buf is None else buf.latency_percentile(90.0)
+            need = sb.delay_need_ns(did)
+            last_bad = None if buf is None else buf.last_bad_time_ns
+            buffered_any = buf is not None and buf.frames_received > 0
+            out[did] = {
+                "frames": dev.frames,
+                "wrong_layout": dev.wrong_layout,
+                "layout_id": dev.layout_id,
+                "layout_ok": dev.layout_id == self.layout.id,
+                "bad_time": 0 if buf is None else buf.frames_bad_time,
+                "bad_time_recent": last_bad is not None and now - last_bad <= sb.stale_ns,
+                "uncalibrated": not size_ok,
+                "in_calibration": cam is not None,
+                "image_size": None if size is None else list(size),
+                "image_size_ok": size_ok,
+                "latency_p90_ms": None if p is None else p / 1e6,
+                "delay_need_ms": None if need is None else need / 1e6,
+                "fps": round(buf.fps, 2) if buf is not None and len(buf) >= 3 else None,
+                "age_ms": (now - buf.last_recv_ns) / 1e6 if buffered_any else None,
+                "contributing": did in contributing,
+            }
+        return out
+
     def stats(self) -> dict:
         tri = self.triangulator
         return {
@@ -431,6 +543,7 @@ class FusionEngine:
             "step_ms_max": self._step_ms_max,
             "frames_total": self._frames_total,
             "frames_wrong_layout": self._frames_wrong_layout,
+            "frames_bad_time": sum(b.frames_bad_time for b in self.buffers.buffers.values()),
             "swapped": {} if tri is None else {d: bool(s) for d, s in zip(tri.device_ids, tri.swapped)},
             "proportions": self.proportions.stats(),
             "face_neutral": self.face.neutral,

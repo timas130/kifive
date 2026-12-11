@@ -2,11 +2,13 @@
 
 Pipeline (verified on synthetic data in docs/research/calib-camera2.md, section A2):
 
-1. **Grouping** (:func:`group_synchronised`): detections from different phones whose hub capture
-   times are within 15 ms form one group (one physical board pose). Extension: when the board is
-   held still (corners move < ``still_px`` between consecutive uploads of the same phone), frames
-   whose still intervals overlap are grouped too; phones upload calibration JPEGs on their own
-   timers, so exact 15 ms coincidences are otherwise rare.
+1. **Grouping** (:func:`group_synchronised`): phones upload calibration JPEGs in hub-time slots
+   (``X-KF-Slot``: one upload per ``calib_interval_ms`` slot, the camera frame nearest the slot
+   time), so detections from different phones with the same slot whose hub capture times are
+   within 40 ms form one group (one physical board pose). Fallbacks for uploads without a slot
+   (or whose slot partner is missing): detections within 15 ms, and still-board grouping (corners
+   move < ``still_px`` between consecutive uploads of the same phone; frames whose still
+   intervals overlap are grouped).
 2. **Per-view board poses**: ``solvePnPGeneric(IPPE)`` + ``solvePnPRefineLM`` per camera and group;
    views with RMS > 2 px are dropped; views where the planar mirror solution fits almost as well
    are flagged ambiguous and only used for initialisation when nothing better exists.
@@ -29,7 +31,7 @@ it to the floor frame.
 from __future__ import annotations
 
 import bisect
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -59,10 +61,15 @@ __all__ = [
     "calibrate_extrinsics",
     "estimate_static_board_pose",
     "GROUP_TOLERANCE_NS",
+    "SLOT_TOLERANCE_NS",
 ]
 
 #: SPEC 9: frames whose effective capture times are within 15 ms belong to one group.
 GROUP_TOLERANCE_NS = 15_000_000
+#: Frames of the same upload slot belong to one group when their hub capture times are within
+#: 40 ms: each phone picks the frame within half a frame period of the slot time (+-17 ms at
+#: 30 fps), plus the error of the phone's own hub-time estimate.
+SLOT_TOLERANCE_NS = 40_000_000
 
 
 class ExtrinsicsError(RuntimeError):
@@ -74,10 +81,11 @@ class ExtrinsicsError(RuntimeError):
 class SyncGroup:
     """Detections of one board pose seen by several cameras."""
 
-    t_ns: int                                  # hub time of the anchor frame
+    t_ns: int                                  # hub time of the anchor (earliest) frame
     dets: dict[str, BoardDetection]            # device_id -> detection
     static: bool = False                       # formed through overlapping still intervals
     max_dt_ns: int = 0                         # largest |t - t_anchor| among members
+    slot: int | None = None                    # formed from the upload slot ``slot``
 
     def __len__(self) -> int:
         return len(self.dets)
@@ -90,8 +98,24 @@ def _median_disp(a: BoardDetection, b: BoardDetection, min_common: int = 6) -> f
     return float(np.median(np.linalg.norm(a.corners[ia] - b.corners[ib], axis=1)))
 
 
-def _still_intervals(frames: Sequence[tuple[int, BoardDetection]], still_px: float, max_gap_ns: int
-                     ) -> list[tuple[int, int]]:
+def _displacement(cache: dict | None) -> Callable[[BoardDetection, BoardDetection], float]:
+    """:func:`_median_disp`, memoised in ``cache`` (a dict owned by the caller) when given, so
+    regrouping after new uploads only measures the new pairs of detections."""
+    if cache is None:
+        return _median_disp
+
+    def disp(a: BoardDetection, b: BoardDetection) -> float:
+        key = (id(a), id(b))
+        hit = cache.get(key)
+        if hit is None or hit[0] is not a or hit[1] is not b:
+            hit = (a, b, _median_disp(a, b))       # holding a and b keeps their ids unique
+            cache[key] = hit
+        return hit[2]
+    return disp
+
+
+def _still_intervals(frames: Sequence[tuple], still_px: float, max_gap_ns: int,
+                     disp: Callable[[BoardDetection, BoardDetection], float] = _median_disp) -> list[tuple[int, int]]:
     """Per frame (sorted by time) the interval during which the board was still in this camera.
 
     Consecutive frames are linked when they are at most ``max_gap_ns`` apart and the shared corners
@@ -99,13 +123,13 @@ def _still_intervals(frames: Sequence[tuple[int, BoardDetection]], still_px: flo
     ``2 * still_px`` from its first frame. Frames not in a chain get a zero-length interval.
     """
     n = len(frames)
-    out = [(t, t) for t, _ in frames]
+    out = [(f[0], f[0]) for f in frames]
     i = 0
     while i < n:
         j = i
         while (j + 1 < n and frames[j + 1][0] - frames[j][0] <= max_gap_ns
-               and _median_disp(frames[j][1], frames[j + 1][1]) < still_px
-               and _median_disp(frames[i][1], frames[j + 1][1]) < 2.0 * still_px):
+               and disp(frames[j][1], frames[j + 1][1]) < still_px
+               and disp(frames[i][1], frames[j + 1][1]) < 2.0 * still_px):
             j += 1
         if j > i:
             for k in range(i, j + 1):
@@ -114,60 +138,166 @@ def _still_intervals(frames: Sequence[tuple[int, BoardDetection]], still_px: flo
     return out
 
 
-def group_synchronised(frames: Mapping[str, Sequence[tuple[int, BoardDetection]]],
-                       tolerance_ns: int = GROUP_TOLERANCE_NS, use_still: bool = True, still_px: float = 0.6,
-                       max_still_gap_ns: int = 600_000_000, min_cams: int = 2) -> list[SyncGroup]:
-    """Group detections ``{device_id: [(t_hub_ns, detection), ...]}`` into synchronised board poses.
+class _Unused:
+    """The not yet used indices of ``0..n-1``: nearest one at or after / at or before an index.
 
-    Greedy in time order: each unused frame anchors a group; every other device contributes its
-    unused frame closest in time that is within ``tolerance_ns`` of the anchor, or (``use_still``)
-    whose still interval overlaps the anchor's still interval (both non-degenerate, padded by the
-    tolerance). Groups with fewer than ``min_cams`` devices are discarded. Each frame is used at
-    most once.
+    Union-find with path halving, so repeated searches never rescan used frames.
     """
+
+    def __init__(self, free: Sequence[bool]):
+        n = len(free)
+        self._next = [k if f else k + 1 for k, f in enumerate(free)] + [n]       # index n: "none"
+        self._prev = [0] + [k + 1 if f else k for k, f in enumerate(free)]       # shifted by one; 0: "none"
+
+    def next(self, k: int) -> int:
+        """Smallest unused index ``>= k`` (``n`` if none)."""
+        nxt = self._next
+        k = min(max(k, 0), len(nxt) - 1)
+        while nxt[k] != k:
+            nxt[k] = nxt[nxt[k]]
+            k = nxt[k]
+        return k
+
+    def prev(self, k: int) -> int:
+        """Largest unused index ``<= k`` (``-1`` if none)."""
+        prv = self._prev
+        i = min(max(k + 1, 0), len(prv) - 1)
+        while prv[i] != i:
+            prv[i] = prv[prv[i]]
+            i = prv[i]
+        return i - 1
+
+    def use(self, k: int) -> None:
+        self._next[k] = k + 1
+        self._prev[k + 1] = k
+
+
+def _slot_members(items: list[tuple[int, str, int]], tolerance_ns: int) -> dict[str, int]:
+    """Uploads of one slot ``[(t, device, index), ...]``: the largest set of devices whose capture
+    times all lie within ``tolerance_ns`` (one frame per device; ties: the tighter set)."""
+    items = sorted(items)
+    best_key, best = None, {}
+    for i, (t0, _, _) in enumerate(items):
+        sel: dict[str, tuple[int, int]] = {}
+        for t, d, k in items[i:]:
+            if t - t0 > tolerance_ns:
+                break
+            sel.setdefault(d, (t, k))
+        key = (len(sel), t0 - max(t for t, _ in sel.values()))
+        if best_key is None or key > best_key:
+            best_key, best = key, {d: k for d, (_, k) in sel.items()}
+    return best
+
+
+def group_synchronised(frames: Mapping[str, Sequence[tuple]], tolerance_ns: int = GROUP_TOLERANCE_NS,
+                       use_still: bool = True, still_px: float = 0.6, max_still_gap_ns: int = 600_000_000,
+                       min_cams: int = 2, slot_tolerance_ns: int = SLOT_TOLERANCE_NS, slot_motion_px: float = 0.2,
+                       cache: dict | None = None) -> list[SyncGroup]:
+    """Group detections ``{device_id: [(t_hub_ns, detection[, slot]), ...]}`` into synchronised board poses.
+
+    1. **Slots**: uploads of different devices with the same slot whose hub capture times are
+       within ``slot_tolerance_ns`` form a group. A member is left out when the board moved fast
+       enough in its camera that the capture time difference to the group's median time shifts
+       it by more than ``slot_motion_px`` (image speed from the device's neighbouring uploads), so
+       held boards (hand tremor) always group but a board swept between phones does not.
+    2. The remaining frames, greedy in time order: each unused frame anchors a group; every other
+       device contributes its unused frame closest in time that is within ``tolerance_ns`` of the
+       anchor, or (``use_still``) whose still interval overlaps the anchor's still interval (both
+       non-degenerate, padded by the tolerance).
+
+    Groups with fewer than ``min_cams`` devices are discarded. Each frame is used at most once.
+    Groups are returned in time order. ``cache``: a dict kept by the caller between calls to
+    memoise corner displacements. Cost ``O(N log N)`` in the number of frames, also when the
+    board rests still for minutes.
+    """
+    disp = _displacement(cache)
     devs = [d for d in frames if len(frames[d]) > 0]
-    per: dict[str, list[tuple[int, BoardDetection]]] = {d: sorted(frames[d], key=lambda x: x[0]) for d in devs}
-    times = {d: [t for t, _ in per[d]] for d in devs}
-    still = {d: (_still_intervals(per[d], still_px, max_still_gap_ns) if use_still else [(t, t) for t in times[d]])
-             for d in devs}
-    max_len = {d: max([hi - lo for lo, hi in still[d]] + [0]) for d in devs}
-    used = {d: np.zeros(len(per[d]), dtype=bool) for d in devs}
-    order = sorted(((t, d, i) for d in devs for i, t in enumerate(times[d])), key=lambda x: (x[0], x[1]))
+    per: dict[str, list[tuple[int, BoardDetection, int | None]]] = {
+        d: sorted(((int(f[0]), f[1], f[2] if len(f) > 2 else None) for f in frames[d]), key=lambda x: x[0])
+        for d in devs}
+    times = {d: [f[0] for f in per[d]] for d in devs}
+    still = {d: (_still_intervals(per[d], still_px, max_still_gap_ns, disp) if use_still
+                 else [(t, t) for t in times[d]]) for d in devs}
+    used = {d: [False] * len(per[d]) for d in devs}
     groups: list[SyncGroup] = []
+
+    def speed(d: str, k: int) -> float:
+        """Image speed (px/s) of the board around frame ``k`` of ``d``: the slower of the displacements
+        to the neighbouring uploads (0 without a neighbour within ``max_still_gap_ns``)."""
+        ts, v = times[d], []
+        for j in (k - 1, k + 1):
+            if 0 <= j < len(ts) and 0 < abs(ts[j] - ts[k]) <= max_still_gap_ns:
+                v.append(disp(per[d][min(j, k)][1], per[d][max(j, k)][1]) * 1e9 / abs(ts[j] - ts[k]))
+        return min(v) if v else 0.0
+
+    by_slot: dict[int, list[tuple[int, str, int]]] = {}
+    for d in devs:
+        for k, (t, _, s) in enumerate(per[d]):
+            if s is not None:
+                by_slot.setdefault(int(s), []).append((t, d, k))
+    for s in sorted(by_slot):
+        members = _slot_members(by_slot[s], slot_tolerance_ns)
+        if len(members) < min_cams:
+            continue
+        t_mid = float(np.median([times[d][k] for d, k in members.items()]))
+        moving = [d for d, k in members.items() if speed(d, k) * abs(times[d][k] - t_mid) / 1e9 > slot_motion_px]
+        for d in moving:                     # captured at another instant of a moving board: unusable
+            used[d][members.pop(d)] = True
+        if len(members) < min_cams:
+            continue
+        t0 = min(times[d][k] for d, k in members.items())
+        for d, k in members.items():
+            used[d][k] = True
+        groups.append(SyncGroup(t_ns=t0, dets={d: per[d][k][1] for d, k in members.items()}, slot=s,
+                                max_dt_ns=max(times[d][k] for d, k in members.items()) - t0))
+
+    # Candidates of a still anchor [lo_a, hi_a]: frames whose still interval overlaps it (padded by
+    # the tolerance). Still intervals of one device are disjoint chains in time order, so their lo
+    # and hi bounds are non-decreasing and the candidates form one index range [k0, k1).
+    lo = {d: [a for a, _ in still[d]] for d in devs}
+    hi = {d: [b for _, b in still[d]] for d in devs}
+    free = {d: _Unused([not u for u in used[d]]) for d in devs}
+    free_still = {d: _Unused([not u and b > a for u, (a, b) in zip(used[d], still[d])]) for d in devs}
+    order = sorted(((t, d, i) for d in devs for i, t in enumerate(times[d]) if not used[d][i]),
+                   key=lambda x: (x[0], x[1]))
     for t_a, d_a, i_a in order:
         if used[d_a][i_a]:
             continue
         lo_a, hi_a = still[d_a][i_a]
-        a_still = hi_a > lo_a
+        a_still = use_still and hi_a > lo_a
         members = {d_a: (i_a, 0)}
         is_static = False
         for d in devs:
             if d == d_a:
                 continue
-            span = tolerance_ns + (hi_a - lo_a) + max_len[d]
-            k0 = bisect.bisect_left(times[d], t_a - span)
-            k1 = bisect.bisect_right(times[d], t_a + span)
-            best, best_dt, best_static = None, None, False
-            for k in range(k0, k1):
-                if used[d][k]:
-                    continue
-                dt = abs(times[d][k] - t_a)
-                ok, via_still = dt <= tolerance_ns, False
-                if not ok and use_still and a_still:
-                    lo, hi = still[d][k]
-                    if hi > lo and lo - tolerance_ns <= hi_a and lo_a <= hi + tolerance_ns:
-                        ok, via_still = True, True
-                if ok and (best_dt is None or dt < best_dt):
-                    best, best_dt, best_static = k, dt, via_still
+            ts = times[d]
+            p = bisect.bisect_left(ts, t_a)
+            best, best_dt, via_still = None, None, False
+            for k in (free[d].prev(p - 1), free[d].next(p)):        # the nearest unused frame
+                if 0 <= k < len(ts):
+                    dt = abs(ts[k] - t_a)
+                    if dt <= tolerance_ns and (best_dt is None or dt < best_dt):
+                        best, best_dt = k, dt
+            if best is None and a_still:
+                k0 = bisect.bisect_left(hi[d], lo_a - tolerance_ns)
+                k1 = bisect.bisect_right(lo[d], hi_a + tolerance_ns)
+                for k in (free_still[d].prev(min(p, k1) - 1), free_still[d].next(max(p, k0))):
+                    if k0 <= k < k1:
+                        dt = abs(ts[k] - t_a)
+                        if best_dt is None or dt < best_dt:
+                            best, best_dt, via_still = k, dt, True
             if best is not None:
                 members[d] = (best, best_dt)
-                is_static |= best_static
+                is_static |= via_still
         if len(members) < min_cams:
             continue
         for d, (k, _) in members.items():
             used[d][k] = True
+            free[d].use(k)
+            free_still[d].use(k)
         groups.append(SyncGroup(t_ns=int(t_a), dets={d: per[d][k][1] for d, (k, _) in members.items()},
                                 static=is_static, max_dt_ns=int(max(dt for _, dt in members.values()))))
+    groups.sort(key=lambda g: g.t_ns)
     return groups
 
 
@@ -556,20 +686,53 @@ def calibrate_extrinsics(groups: Sequence[SyncGroup | Mapping[str, BoardDetectio
 
 
 # =============================================================================== static board (floor)
+def _placements(cands: list[tuple[BoardPose, np.ndarray]], rot_deg: float, trans_m: float) -> list[list[int]]:
+    """Cluster views of a board lying still (``[(pose, T_ref_cam), ...]``) into placements: views
+    whose poses agree within ``rot_deg`` / ``trans_m`` (either IPPE solution of the other view).
+    Greedy: the (preferably unambiguous) view that most remaining views agree with seeds the next
+    cluster."""
+    prim = [Tr @ p.T for p, Tr in cands]
+    alt = [Tr @ p.alt_T if p.alt_T is not None else T for (p, Tr), T in zip(cands, prim)]
+    R, t = np.asarray([T[:3, :3] for T in prim]), np.asarray([T[:3, 3] for T in prim])
+    cos_min = np.cos(np.radians(rot_deg))
+
+    def close(Rb: np.ndarray, tb: np.ndarray) -> np.ndarray:
+        cos = (np.einsum("iab,jab->ij", R, Rb) - 1.0) / 2.0
+        return (cos >= cos_min) & (np.linalg.norm(t[:, None] - tb[None], axis=2) < trans_m)
+
+    agree = close(R, t) | close(np.asarray([T[:3, :3] for T in alt]), np.asarray([T[:3, 3] for T in alt]))
+    firm = np.array([not p.ambiguous for p, _ in cands])
+    left = np.ones(len(cands), dtype=bool)
+    clusters = []
+    while left.any():
+        seeds = np.flatnonzero(left & firm) if (left & firm).any() else np.flatnonzero(left)
+        s = seeds[int(np.argmax(agree[seeds][:, left].sum(axis=1)))]
+        members = np.flatnonzero(left & agree[s])
+        clusters.append(members.tolist())
+        left[members] = False
+    return clusters
+
+
 def estimate_static_board_pose(observations: Sequence[tuple[int, BoardDetection]], K: Sequence[np.ndarray],
                                D: Sequence[np.ndarray], T_cam_ref: Sequence[np.ndarray], min_corners: int = 6,
-                               max_pnp_rms_px: float = 2.0, f_scale_px: float = 1.0
+                               max_pnp_rms_px: float = 2.0, f_scale_px: float = 1.0,
+                               times: Sequence[int] | None = None, min_rest_ns: int = 500_000_000
                                ) -> tuple[np.ndarray, dict]:
     """Pose ``T_ref_board`` of a board that did not move, from any number of detections per camera
     (``observations = [(camera_index, detection), ...]``) with fixed, calibrated cameras.
 
+    With ``times`` (hub capture time per observation) the views are first clustered into board
+    placements (poses within 5 deg / 10 cm) and only the most recent placement is used: the largest
+    cluster, or a later one with at least 3 views over ``min_rest_ns`` (a board laid down again
+    elsewhere, as opposed to views of the board being carried).
     Initialisation: robust mean of the per-view PnP poses mapped to the reference frame (views that
     disagree, e.g. because the board was moved, are dropped). Refinement: Huber least squares of
     the 6 board-pose parameters over the reprojection errors of all consistent views.
-    Returns ``(T_ref_board, info)`` with per-camera RMS and the number of views used.
+    Returns ``(T_ref_board, info)`` with per-camera RMS, the number of views used and the number of
+    ``placements`` seen.
     """
-    cands, views = [], []
-    for c, det in observations:
+    cands, views, when = [], [], []
+    for k, (c, det) in enumerate(observations):
         if det is None or len(det) < min_corners:
             continue
         p = solve_board_pose(det, K[c], D[c], min_corners=min_corners)
@@ -577,8 +740,18 @@ def estimate_static_board_pose(observations: Sequence[tuple[int, BoardDetection]
             continue
         cands.append((p, inv_T(T_cam_ref[c])))
         views.append((c, det if p.inliers is None else det.subset(p.inliers)))
+        when.append(0 if times is None else int(times[k]))
     if not cands:
         raise ExtrinsicsError("the board was not detected by any calibrated camera")
+    n_views, n_places = len(views), 1
+    if times is not None and len(cands) > 1:
+        clusters = _placements(cands, 5.0, 0.10)
+        largest = max(clusters, key=len)
+        places = [m for m in clusters if m is largest
+                  or (len(m) >= 3 and max(when[i] for i in m) - min(when[i] for i in m) >= min_rest_ns)]
+        latest = max(places, key=lambda m: max(when[i] for i in m))
+        cands, views = [cands[i] for i in latest], [views[i] for i in latest]
+        n_places = len(places)
     T0 = _init_board_pose(cands)
     # Consistency: drop views whose own pose (best IPPE solution matching T0) is far from the consensus.
     keep = []
@@ -609,5 +782,5 @@ def estimate_static_board_pose(observations: Sequence[tuple[int, BoardDetection]
     T = to_T(res.x[:3], res.x[3:])
     r = res.fun.reshape(-1, 2)
     per_cam = {int(c): _rms(r[cam == c]) for c in np.unique(cam)}
-    return T, {"rms_px": _rms(r), "per_camera_rms_px": per_cam, "views_used": len(keep), "views_total": len(views),
-               "cameras": sorted({int(c) for c, _ in keep})}
+    return T, {"rms_px": _rms(r), "per_camera_rms_px": per_cam, "views_used": len(keep), "views_total": n_views,
+               "placements": n_places, "cameras": sorted({int(c) for c, _ in keep})}

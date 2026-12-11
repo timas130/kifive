@@ -10,6 +10,7 @@ import pytest
 from kifive_hub import layouts as Lay
 from kifive_hub import quat as Q
 from kifive_hub import skeleton as S
+from kifive_hub.face import deform_face
 from kifive_hub.solver import PoseSolver, SolverConfig, frame_from, rot_between
 
 import synth_helpers as H
@@ -279,3 +280,43 @@ def test_helpers():
     F = frame_from(a, b)
     np.testing.assert_allclose(F @ np.swapaxes(F, 1, 2), np.tile(np.eye(3), (20, 1, 1)), atol=1e-12)
     assert np.allclose(np.linalg.det(F), 1.0)
+
+
+def test_head_ignores_jaw_opening():
+    """The head direction is anchored on the nose base (rigid with the skull), not on the lips: a
+    talking actor's head and neck must not nod with the jaw (SPEC 7.6)."""
+    layout = Lay.COCO_WHOLEBODY
+    gr, gp = H.pose_from_locals(Q.identity(64))
+    X0 = H.keypoints(layout, gr, gp)
+    f0 = layout.idx("face_0")
+    valid = np.ones(layout.num_kpts, bool)
+    for jaw in (0.3, 1.0):
+        X = X0.copy()
+        X[f0:f0 + 68] = deform_face(X0[f0:f0 + 68], jaw_open=jaw, pucker=jaw, smile_l=jaw)
+        res = PoseSolver(layout).solve(0, X, valid)
+        for b in ("head", "neck_01", "neck_02"):
+            assert math.degrees(Q.angle(res.global_rot[B[b]])) < 0.5, (jaw, b)
+
+
+def test_release_blends_out_the_lock_offset():
+    """A planted foot swept away quickly: after the release the IK correction fades from the offset
+    at release to zero (it must not lag behind the moving foot by more than that offset)."""
+    layout = Lay.COCO_WHOLEBODY
+    sol = PoseSolver(layout, SolverConfig(foot_ik=True))
+    leg = float(np.linalg.norm(S.REST_POS_W[B["foot_l"]] - S.REST_POS_W[B["thigh_l"]]))
+    valid = np.ones(layout.num_kpts, bool)
+    contacts, gaps = [], []
+    for k in range(60):
+        x = 0.0 if k < 20 else min(0.4, 0.025 * (k - 20))            # 1.5 m/s outward from tick 20
+        L = Q.identity(64)
+        L[B["thigh_l"]] = Q.from_axis_angle([0.0, 1.0, 0.0], -math.asin(x / leg))
+        gr, gp = H.pose_from_locals(L)
+        res = sol.solve(k * 16_666_667, H.keypoints(layout, gr, gp), valid)
+        contacts.append(res.contacts[0])
+        gaps.append(float(np.linalg.norm(res.global_pos[B["foot_l"]] - gp[B["foot_l"]])))
+    assert contacts[19] and not contacts[-1]
+    rel = contacts.index(False, 20)
+    blend = gaps[rel:rel + 10]                                        # 0.15 s at 60 Hz
+    assert gaps[rel] < 0.06
+    assert all(b <= a + 1e-6 for a, b in zip(blend, blend[1:])), np.round(blend, 3)
+    assert gaps[rel + 10] < 1e-3

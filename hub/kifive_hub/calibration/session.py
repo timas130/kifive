@@ -3,21 +3,29 @@
 Steps: ``intrinsics`` -> ``extrinsics`` -> ``floor`` -> save (``idle`` = ignore uploads).
 
 * :meth:`CalibrationSession.add_frame` is called for every calibration JPEG upload (``X-KF-Kind:
-  calib``/``snapshot``) with the frame's effective capture time already converted to hub time. It
-  returns immediately; decoding and ChArUco detection run in a thread pool. Each frame is tagged
-  with the step that was active when it arrived. Frames are dropped (and counted) when more than
-  ``max_pending`` are queued.
+  calib``/``snapshot``) with the frame's effective capture time already converted to hub time
+  and the upload's ``X-KF-Slot``. It returns immediately; decoding and ChArUco detection run in a
+  thread pool. Each frame is tagged with the step that was active when it arrived. Frames are
+  dropped (and counted) when more than ``max_pending`` are queued.
 * Intrinsics views are selected online per phone (:class:`ViewSelector`: >= 12 corners, coverage
   grid 8x6 + pose diversity); :meth:`compute_intrinsics` runs ``calibrateCamera`` per phone.
-* :meth:`compute_extrinsics` groups the extrinsics-step detections of all phones by hub time
-  (15 ms, plus still-board grouping, see :func:`group_synchronised`) and runs the multi-camera
-  solver; the provisional world frame is camera 0 (level, 1.5 m high) until a floor is set.
+  New intrinsics of a camera that is in the current result make the extrinsics stale, and
+  :meth:`save` refuses until the extrinsics are computed again.
+* :meth:`compute_extrinsics` groups the extrinsics-step detections of all phones (same upload
+  slot within 40 ms, else 15 ms or still-board grouping, see :func:`group_synchronised`) and runs
+  the multi-camera solver. When a calibration is already in use (loaded or computed before), the
+  new solve is placed in its world through the phones that did not move and phones without new
+  views keep their poses; otherwise the provisional world frame is camera 0 (level, oriented by
+  the phone's upright rotation, 1.5 m high) until a floor is set. Starting a new extrinsics
+  capture after a solve discards the frames of the previous capture.
 * :meth:`set_floor_from_board` uses the floor-step detections (board lying on the floor, any
-  number of frames per phone, no synchronisation needed because the board is static);
+  number of frames per phone, no synchronisation needed because the board is static; entering
+  the floor step discards older floor frames and only the most recent board placement counts);
   :meth:`set_floor_from_points` uses triangulated ankle/heel points from tracking.
 * :meth:`save` writes ``data_dir/calibration.json`` atomically and keeps timestamped backups of
   the previous file in ``data_dir/calibration_backups/``.
-* :meth:`status` is a JSON-able progress report (per camera counts, coverage, RMS, hints).
+* :meth:`status` is a cheap JSON-able progress report (per camera counts, coverage, RMS, hints);
+  the number of synchronised extrinsics groups is recounted in the thread pool after uploads.
 
 All public methods are thread-safe. ``compute_*`` / ``set_floor_*`` are CPU-bound (up to a few
 seconds) and should be called from a worker thread by an asyncio app.
@@ -29,10 +37,11 @@ import copy
 import datetime as _dt
 import json
 import logging
+import math
 import os
 import shutil
 import threading
-import time
+from collections.abc import Mapping
 from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,11 +50,14 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .. import clock
 from .detect import BoardDetection, BoardDetector
 from .extrinsics import (
     GROUP_TOLERANCE_NS,
+    SLOT_TOLERANCE_NS,
     ExtrinsicsError,
     ExtrinsicsResult,
+    SyncGroup,
     calibrate_extrinsics,
     estimate_static_board_pose,
     group_synchronised,
@@ -63,8 +75,10 @@ from .refine import RefineError, refine_with_keypoints
 from .store import BoardConfig, Calibration, CameraCalib
 from .world import (
     WorldFrameError,
+    align_with_calibration,
     transform_calibration,
     up_hint_from_cameras,
+    up_hint_from_upright,
     world_from_camera0,
     world_from_floor_board,
     world_from_floor_points,
@@ -77,6 +91,8 @@ log = logging.getLogger(__name__)
 STEPS = ("idle", "intrinsics", "extrinsics", "floor")
 CALIBRATION_FILE_NAME = "calibration.json"
 BACKUP_DIR_NAME = "calibration_backups"
+#: While uploads arrive, the extrinsics groups are recounted at most this often.
+GROUP_COUNT_INTERVAL_S = 0.5
 
 
 @dataclass
@@ -84,6 +100,7 @@ class _Frame:
     t_hub_ns: int
     step: str
     det: BoardDetection | None
+    slot: int | None = None
 
 
 @dataclass
@@ -107,6 +124,15 @@ class _Device:
     last_corners: int = 0
     last_overlay: list[list[float]] = field(default_factory=list)
     messages: list[str] = field(default_factory=list)
+    upright_deg: float | None = None
+
+
+def _finite(v: Any) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _jsonable(v: Any) -> Any:
@@ -126,13 +152,26 @@ def _jsonable(v: Any) -> Any:
     return v
 
 
+def _up_hint(calib: Calibration, upright: Mapping[str, float], points: np.ndarray) -> tuple[np.ndarray, str]:
+    """Rough world "up" for fitting the floor to foot points, and where it came from."""
+    if calib.world.get("method") in ("board_floor", "feet"):
+        return np.array([0.0, 0.0, 1.0]), "world"
+    up = up_hint_from_upright(calib.cameras, upright)
+    if up is not None:
+        return up, "upright"
+    if calib.world.get("method") == "camera0" and calib.world.get("camera0_upright_deg") is not None:
+        return np.array([0.0, 0.0, 1.0]), "camera0"
+    return up_hint_from_cameras(calib.cameras, points), "cameras"
+
+
 class CalibrationSession:
     """See module docstring."""
 
     def __init__(self, board: BoardConfig, data_dir: Path, executor: Executor | None = None, *,
                  initial: Calibration | None = None, group_tolerance_ns: int = GROUP_TOLERANCE_NS,
-                 max_pending: int = 64, record_dir: Path | None = None, target_views: int = 25,
-                 min_views: int = 8, floor_origin: str = "board_origin", board_thickness_m: float = 0.0,
+                 slot_tolerance_ns: int = SLOT_TOLERANCE_NS, max_pending: int = 64,
+                 record_dir: Path | None = None, target_views: int = 25, min_views: int = 8,
+                 floor_origin: str = "board_origin", board_thickness_m: float = 0.0,
                  provisional_camera_height_m: float = 1.5, max_backups: int = 20):
         self.board = BoardConfig.from_json(board.to_json())
         self.data_dir = Path(data_dir)
@@ -141,6 +180,7 @@ class CalibrationSession:
                                                                    thread_name_prefix="kf-calib")
         self._detector = BoardDetector(self.board)
         self.group_tolerance_ns = int(group_tolerance_ns)
+        self.slot_tolerance_ns = int(slot_tolerance_ns)
         self.max_pending = int(max_pending)
         self.record_dir = None if record_dir is None else Path(record_dir)
         self.target_views = int(target_views)
@@ -158,15 +198,18 @@ class CalibrationSession:
         self._devices: dict[str, _Device] = {}
         self._initial = copy.deepcopy(initial) if initial is not None else None
         self._calib: Calibration | None = copy.deepcopy(initial) if initial is not None else None
-        self._ext: ExtrinsicsResult | None = None
+        self._ext: ExtrinsicsResult | None = None                   # solve of the current extrinsics frames
         self._ext_summary: dict | None = None
-        self._ext_stale = False
+        self._intr_pending: set[str] = set()                        # new intrinsics not in the result yet
         self._floor_summary: dict | None = None
         self._refine_summary: dict | None = None
         self._last_error: str | None = None
         self._saved_path: str | None = None
-        self._groups_cache: tuple[int, int, int] | None = None     # (version, groups, static groups)
-        self._version = 0
+        self._ext_version = 0                                       # bumped when the extrinsics frames change
+        self._groups = (0, 0, 0, 0)          # (version, groups, still groups, slot groups) of the extrinsics frames
+        self._grouping = False                                      # a group count is queued or running
+        self._grouped_at = -math.inf                                # clock.now_s() when the last count started
+        self._disp_cache: dict = {}                                 # corner displacements (group_synchronised)
         self._recorded_cameras = ""
         if self.record_dir is not None:
             self.record_dir.mkdir(parents=True, exist_ok=True)
@@ -174,17 +217,24 @@ class CalibrationSession:
 
     # ================================================================== frame intake
     def add_frame(self, device_id: str, t_hub_ns: int, jpeg: bytes, image_size: tuple[int, int] | None = None,
-                  intrinsics_hint=None, *, name: str | None = None, distortion_hint=None) -> None:
+                  intrinsics_hint=None, *, name: str | None = None, distortion_hint=None, slot: int | None = None,
+                  upright_deg: float | None = None) -> None:
         """Queue a calibration JPEG for decoding and detection (returns immediately).
 
         ``t_hub_ns``: effective capture time in hub time (SPEC 2.2). ``image_size``: the phone's
         configured size (checked against the decoded image). ``intrinsics_hint``:
-        ``[fx, fy, cx, cy, s]`` from HELLO/STATUS (initial guess for calibrateCamera).
+        ``[fx, fy, cx, cy, s]`` from HELLO/STATUS (initial guess for calibrateCamera). ``slot``:
+        the upload's hub-time slot (``X-KF-Slot``), ``None`` when the phone sent none.
+        ``upright_deg``: the phone's ``upright_rotation_deg`` from STATUS (orients the provisional
+        world and the floor-from-feet fit).
         """
         did = str(device_id).lower()
         with self._lock:
             dev = self._device(did, name)
             dev.received += 1
+            theta = _finite(upright_deg)
+            if theta is not None:
+                dev.upright_deg = theta % 360.0
             if intrinsics_hint is not None:
                 K = camera_matrix_from_hint(intrinsics_hint, image_size)
                 if K is not None:
@@ -202,7 +252,8 @@ class CalibrationSession:
             self._pending += 1
             gen = self._gen[step]
         try:
-            self._executor.submit(self._process, did, int(t_hub_ns), bytes(jpeg), step, gen, image_size)
+            self._executor.submit(self._process, did, int(t_hub_ns), bytes(jpeg), step, gen, image_size,
+                                  None if slot is None else int(slot))
         except RuntimeError:                                # executor shut down
             with self._lock:
                 self._pending -= 1
@@ -223,12 +274,12 @@ class CalibrationSession:
         return dev
 
     def _process(self, did: str, t_hub_ns: int, jpeg: bytes, step: str, gen: int,
-                 image_size: tuple[int, int] | None) -> None:
+                 image_size: tuple[int, int] | None, slot: int | None) -> None:
         try:
             img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
             det = None if img is None else self._detector.detect(img)
             if self.record_dir is not None and img is not None:
-                self._record(did, t_hub_ns, jpeg, step)
+                self._record(did, t_hub_ns, jpeg, step, slot)
             with self._lock:
                 if gen != self._gen[step]:
                     return                                   # step was reset while this frame was queued
@@ -244,9 +295,12 @@ class CalibrationSession:
                 if dev.image_size is not None and dev.image_size != size:
                     self._note(dev, f"resolution changed {dev.image_size[0]}x{dev.image_size[1]} -> "
                                     f"{size[0]}x{size[1]}: earlier frames discarded")
+                    if any(f.step == "extrinsics" for f in dev.frames):
+                        self._ext_frames_changed(removed=True)
                     dev.frames.clear()
                     dev.selector = None
                     dev.intrinsics = None
+                    self._intr_pending.discard(did)
                 if dev.image_size != size:
                     dev.image_size = size
                     dev.selector = None
@@ -256,8 +310,9 @@ class CalibrationSession:
                 if det is None:
                     return
                 dev.detected += 1
-                dev.frames.append(_Frame(t_hub_ns, step, det))
-                self._version += 1
+                dev.frames.append(_Frame(t_hub_ns, step, det, slot))
+                if step == "extrinsics":
+                    self._ext_frames_changed()
                 if step in ("intrinsics", "extrinsics"):
                     if dev.selector is None:
                         dev.selector = ViewSelector(size, GRID, K_guess=dev.K_hint)
@@ -269,19 +324,21 @@ class CalibrationSession:
         finally:
             with self._lock:
                 self._pending -= 1
+                self._kick_grouping()
                 if self._pending == 0:
                     self._idle.notify_all()
 
-    def _record(self, did: str, t_hub_ns: int, jpeg: bytes, step: str) -> None:
+    def _record(self, did: str, t_hub_ns: int, jpeg: bytes, step: str, slot: int | None) -> None:
         """Save an upload in the offline folder layout (see ``offline.py``); keeps ``cameras.json`` current."""
         d = self.record_dir / step / did
         d.mkdir(parents=True, exist_ok=True)
-        (d / f"{t_hub_ns}.jpg").write_bytes(jpeg)
+        (d / (f"{t_hub_ns}.jpg" if slot is None else f"slot{slot}_{t_hub_ns}.jpg")).write_bytes(jpeg)
         with self._lock:
             cams = {k: {"name": v.name,
                         "intrinsics_hint": None if v.K_hint is None else [v.K_hint[0, 0], v.K_hint[1, 1], v.K_hint[0, 2],
                                                                           v.K_hint[1, 2], 0.0],
-                        "distortion_hint": None if v.dist_hint is None else v.dist_hint.tolist()}
+                        "distortion_hint": None if v.dist_hint is None else v.dist_hint.tolist(),
+                        "upright_deg": v.upright_deg}
                     for k, v in self._devices.items()}
             text = json.dumps(_jsonable(cams), indent=2) + "\n"
             if text == self._recorded_cameras:
@@ -297,15 +354,18 @@ class CalibrationSession:
         del dev.messages[:-5]
 
     def flush(self, timeout: float | None = None) -> bool:
-        """Wait until all queued frames are processed; ``False`` on timeout."""
-        deadline = None if timeout is None else time.monotonic() + timeout
+        """Wait until all queued frames are processed and the extrinsics groups are counted;
+        ``False`` on timeout."""
+        deadline = None if timeout is None else clock.now_s() + timeout
         with self._idle:
-            while self._pending > 0:
-                remaining = None if deadline is None else deadline - time.monotonic()
+            while True:
+                self._kick_grouping(now=True)
+                if self._pending == 0:
+                    return True
+                remaining = None if deadline is None else deadline - clock.now_s()
                 if remaining is not None and remaining <= 0:
                     return False
                 self._idle.wait(remaining)
-        return True
 
     def close(self) -> None:
         """Shut down the thread pool if the session created it."""
@@ -314,11 +374,24 @@ class CalibrationSession:
 
     # ================================================================== steps
     def set_step(self, step: str) -> None:
-        """``"intrinsics"`` | ``"extrinsics"`` | ``"floor"`` | ``"idle"``."""
+        """``"intrinsics"`` | ``"extrinsics"`` | ``"floor"`` | ``"idle"``.
+
+        Entering ``"floor"`` from another step starts a new floor capture: earlier floor frames are
+        discarded (the board is laid down anew). Entering ``"extrinsics"`` after the current
+        extrinsics frames were solved starts a new capture as well, so frames from before a phone
+        was moved are not mixed in; the computed result stays until the next compute.
+        """
         if step not in STEPS:
             raise ValueError(f"unknown calibration step {step!r} (one of {', '.join(STEPS)})")
         with self._lock:
+            if step != self._step:
+                if step == "floor":
+                    self._clear_frames("floor")
+                elif step == "extrinsics" and self._ext is not None:
+                    self._clear_frames("extrinsics")
+                    self._ext = None
             self._step = step
+            self._kick_grouping(now=True)
 
     @property
     def step(self) -> str:
@@ -336,34 +409,89 @@ class CalibrationSession:
                 self._calib = copy.deepcopy(self._initial)
                 self._ext = None
                 self._ext_summary = self._floor_summary = self._refine_summary = None
-                self._ext_stale = False
+                self._intr_pending.clear()
                 self._last_error = None
                 self._step = "idle"
+                self._ext_frames_changed(removed=True)
             elif step == "intrinsics":
-                self._gen[step] += 1
                 for dev in self._devices.values():
-                    dev.frames = [f for f in dev.frames if f.step != "intrinsics"]
-                    dev.selector = None
                     dev.intrinsics = None
                     dev.intrinsics_error = None
-                    self._rebuild_selector(dev)
+                self._clear_frames("intrinsics")
+                self._intr_pending.clear()
             elif step == "extrinsics":
-                self._gen[step] += 1
-                for dev in self._devices.values():
-                    dev.frames = [f for f in dev.frames if f.step != "extrinsics"]
-                    self._rebuild_selector(dev)
+                self._clear_frames("extrinsics")
                 self._ext = None
                 self._ext_summary = self._floor_summary = self._refine_summary = None
-                self._ext_stale = False
                 self._calib = copy.deepcopy(self._initial)
+                self._intr_pending = {d for d, dev in self._devices.items()
+                                      if dev.intrinsics is not None and self._intrinsics_differ(d, dev.intrinsics)}
             elif step == "floor":
-                self._gen[step] += 1
-                for dev in self._devices.values():
-                    dev.frames = [f for f in dev.frames if f.step != "floor"]
+                self._clear_frames("floor")
                 self._floor_summary = None
             elif step != "idle":
                 raise ValueError(f"unknown calibration step {step!r}")
-            self._version += 1
+            self._kick_grouping(now=True)
+
+    def _clear_frames(self, step: str) -> None:
+        """(Lock held.) Discard one step's frames, including those still queued for detection."""
+        self._gen[step] += 1
+        for dev in self._devices.values():
+            dev.frames = [f for f in dev.frames if f.step != step]
+            if step in ("intrinsics", "extrinsics"):
+                self._rebuild_selector(dev)
+        if step == "extrinsics":
+            self._ext_frames_changed(removed=True)
+
+    def _ext_frames_changed(self, removed: bool = False) -> None:
+        """(Lock held.) The extrinsics frames changed: their groups must be recounted; after a
+        removal the cached corner displacements are dropped as well."""
+        self._ext_version += 1
+        if removed:
+            self._disp_cache = {}
+
+    def _group(self, frames: dict, cache: dict) -> list[SyncGroup]:
+        return group_synchronised(frames, self.group_tolerance_ns, slot_tolerance_ns=self.slot_tolerance_ns,
+                                  cache=cache)
+
+    def _kick_grouping(self, now: bool = False) -> None:
+        """(Lock held.) Recount the extrinsics groups in the thread pool if the frames changed.
+
+        One count at a time, and (unless ``now``) at most every :data:`GROUP_COUNT_INTERVAL_S`;
+        new uploads, :meth:`status` and :meth:`flush` ask for the next one. Counted as pending
+        work, so :meth:`flush` waits for it.
+        """
+        if self._grouping or self._groups[0] == self._ext_version:
+            return
+        if not now and clock.now_s() - self._grouped_at < GROUP_COUNT_INTERVAL_S:
+            return
+        self._grouping = True
+        self._grouped_at = clock.now_s()
+        self._pending += 1
+        try:
+            self._executor.submit(self._count_groups)
+        except RuntimeError:                                # executor shut down
+            self._grouping = False
+            self._pending -= 1
+
+    def _count_groups(self) -> None:
+        with self._lock:
+            version = self._ext_version
+            frames = self._frames_for("extrinsics")
+            cache = self._disp_cache
+        try:
+            groups = self._group(frames, cache) if any(frames.values()) else []
+            counts = (len(groups), sum(g.static for g in groups), sum(g.slot is not None for g in groups))
+        except Exception:                                    # never let a bad frame stop the counting
+            log.exception("calibration grouping failed")
+            counts = None
+        with self._lock:
+            self._groups = (version, *(self._groups[1:] if counts is None else counts))
+            self._grouping = False
+            self._kick_grouping()
+            self._pending -= 1
+            if self._pending == 0:
+                self._idle.notify_all()
 
     def _rebuild_selector(self, dev: _Device) -> None:
         if dev.image_size is None:
@@ -402,8 +530,10 @@ class CalibrationSession:
                     dev = self._devices.get(did)
                     if dev is not None and dev.image_size == size:
                         dev.intrinsics, dev.intrinsics_error = res, None
-                        if self._ext is not None and did in self._ext.device_ids:
-                            self._ext_stale = True
+                        if self._intrinsics_differ(did, res):
+                            self._intr_pending.add(did)
+                        else:
+                            self._intr_pending.discard(did)
             except IntrinsicsError as e:
                 out[did] = {"error": str(e)}
                 with self._lock:
@@ -411,6 +541,14 @@ class CalibrationSession:
                         self._devices[did].intrinsics_error = str(e)
         ok = bool(out) and all("error" not in v for v in out.values())
         return {"ok": ok, "cameras": out}
+
+    def _intrinsics_differ(self, did: str, res: IntrinsicsResult) -> bool:
+        """(Lock held.) The result has camera ``did`` with intrinsics other than ``res``."""
+        cam = None if self._calib is None else self._calib.by_device(did)
+        if cam is None:
+            return False
+        return (tuple(cam.image_size) != tuple(res.image_size) or not np.allclose(cam.K, res.K, rtol=0.0, atol=1e-9)
+                or not np.allclose(cam.dist, np.ravel(res.dist)[:5], rtol=0.0, atol=1e-12))
 
     def _intrinsics_for(self, dev: _Device) -> tuple[np.ndarray, np.ndarray, float, str] | None:
         """Best available intrinsics for a phone: computed now > initial calibration (same size)."""
@@ -424,16 +562,22 @@ class CalibrationSession:
         return None
 
     # ================================================================== extrinsics
-    def _frames_for(self, step: str) -> dict[str, list[tuple[int, BoardDetection]]]:
-        return {did: [(f.t_hub_ns, f.det) for f in dev.frames if f.step == step and f.det is not None]
+    def _frames_for(self, step: str) -> dict[str, list[tuple[int, BoardDetection, int | None]]]:
+        return {did: [(f.t_hub_ns, f.det, f.slot) for f in dev.frames if f.step == step and f.det is not None]
                 for did, dev in self._devices.items()}
 
     def compute_extrinsics(self, ref_device: str | None = None, refine_intrinsics: bool = False,
-                           auto_intrinsics: bool = True) -> dict:
+                           auto_intrinsics: bool = True, merge: bool = True) -> dict:
         """Solve camera poses from the extrinsics-step frames (see module docstring).
 
         Phones without intrinsics are calibrated first from their selected views when
-        ``auto_intrinsics``. Returns a JSON-able summary (``ok``, per-camera RMS, groups, ...).
+        ``auto_intrinsics``. With ``merge`` and a current result (a loaded or earlier calibration),
+        the solve is placed in that result's world through the phones that did not move
+        (:func:`align_with_calibration`) and its phones without new views are carried over.
+        Returns a JSON-able summary (``ok``, per-camera RMS, groups, ``cameras_added`` /
+        ``cameras_moved`` / ``cameras_carried_over`` / ``cameras_dropped``, ...); ``needs_confirm``
+        is set when the result drops phones of the current result or replaces its floor world
+        by a provisional one (``warning`` says why), so an app should not put it in use unasked.
         """
         self.flush()
         if auto_intrinsics:
@@ -452,8 +596,11 @@ class CalibrationSession:
                     missing.append(d.device_id)
                 else:
                     intr[d.device_id] = v
-            names = {d.device_id: d.name for d in devs}
+            names = {d.device_id: d.name for d in self._devices.values()}
             sizes = {d.device_id: d.image_size for d in devs}
+            upright = {d.device_id: d.upright_deg for d in devs}
+            base = copy.deepcopy(self._calib) if merge and self._calib is not None and self._calib.cameras else None
+            cache = self._disp_cache
         if missing:
             return self._fail("extrinsics", f"no intrinsics for {', '.join(missing)}: run the intrinsics step first")
         if len(devs) < 2:
@@ -463,31 +610,84 @@ class CalibrationSession:
             ref = str(ref_device).lower()
         else:
             ref = device_ids[0]
-        groups = group_synchronised({k: frames[k] for k in device_ids}, self.group_tolerance_ns)
+        groups = self._group({k: frames[k] for k in device_ids}, cache)
         try:
             ext = calibrate_extrinsics(groups, {k: (v[0], v[1]) for k, v in intr.items()}, device_ids=device_ids,
                                        ref=ref, refine_intrinsics=refine_intrinsics)
         except ExtrinsicsError as e:
             return self._fail("extrinsics", str(e), groups=len(groups))
-        T_world_ref = world_from_camera0(np.eye(4), self.provisional_camera_height_m)
-        cams = []
+
+        old_ids = [] if base is None else base.device_ids
+        if base is not None:
+            for c in base.cameras:
+                names.setdefault(c.device_id, c.name)
+        T_new = dict(zip(ext.device_ids, ext.T_cam_ref))
+        T_world_ref, align = (None, None) if base is None else align_with_calibration(T_new, base)
+        aligned = T_world_ref is not None
+        if aligned:
+            world = dict(base.world)
+        else:
+            theta = upright.get(ref)
+            T_world_ref = world_from_camera0(np.eye(4), self.provisional_camera_height_m, theta or 0.0)
+            world = {"method": "camera0", "floor_z": 0.0, "camera0_height_m": self.provisional_camera_height_m}
+            if theta is not None:
+                world["camera0_upright_deg"] = theta
+        cams = {}
         for i, did in enumerate(ext.device_ids):
-            T_cw = ext.T_cam_ref[i] @ inv_T(T_world_ref)
-            cams.append(CameraCalib(device_id=did, name=names[did], image_size=sizes[did], K=ext.K[i], dist=ext.dist[i],
+            T_cw = T_new[did] @ inv_T(T_world_ref)
+            cams[did] = CameraCalib(device_id=did, name=names[did], image_size=sizes[did], K=ext.K[i], dist=ext.dist[i],
                                     R=T_cw[:3, :3], t=T_cw[:3, 3], intrinsics_rms_px=float(intr[did][2]),
-                                    extrinsics_rms_px=float(ext.per_camera_rms_px[did])))
-        calib = Calibration(cameras=cams, board=copy.deepcopy(self.board),
-                            world={"method": "camera0", "floor_z": 0.0,
-                                   "camera0_height_m": self.provisional_camera_height_m})
+                                    extrinsics_rms_px=float(ext.per_camera_rms_px[did]))
+        carried = [c.device_id for c in base.cameras if c.device_id not in cams] if aligned else []
+        for did in carried:
+            cams[did] = copy.deepcopy(base.by_device(did))
+        ids = ([d for d in old_ids if d in cams] + [d for d in ext.device_ids if d not in old_ids]) if aligned \
+            else list(ext.device_ids)
+        calib = Calibration(cameras=[cams[d] for d in ids], board=copy.deepcopy(self.board), world=world)
+
+        dropped = [d for d in old_ids if d not in cams]
+        moved = [] if align is None else align["moved"]
+        world_reset = base is not None and not aligned and base.world.get("method") != "camera0"
+
+        def label(dids: list[str]) -> str:
+            return ", ".join(names.get(d) or d for d in dids)
+
+        warnings = []
+        if align is not None and align["ambiguous"]:
+            warnings.append(f"{label(align['common'])} no longer match the calibration in use and no two of them "
+                            "agree, so it is unknown which phones moved: show the board to more phones that did not "
+                            "move as well")
+        if dropped:
+            warnings.append(f"{label(dropped)} dropped (no views in this capture)")
+        if world_reset:
+            warnings.append(f"the {base.world.get('method')} world of the calibration in use is replaced by a "
+                            "provisional one")
+        if align is not None and align["single"]:
+            warnings.append(f"placed in the existing world through {label(align['aligned_on'])} alone: if that phone "
+                            "moved as well, capture the board with more phones")
+        if moved:
+            warnings.append(f"{label(moved)} moved since the calibration in use: new poses")
+        with self._lock:
+            stale = [d for d in carried if d in self._intr_pending]
+        if stale:
+            warnings.append(f"the new intrinsics of {label(stale)} are not used: no views of them in this capture")
         summary = _jsonable({"ok": True, **ext.to_json(), "groups": len(groups),
                              "static_groups": sum(1 for g in groups if g.static),
-                             "intrinsics_source": {k: v[3] for k, v in intr.items()}})
+                             "slot_groups": sum(1 for g in groups if g.slot is not None),
+                             "intrinsics_source": {k: v[3] for k, v in intr.items()},
+                             "world_method": world["method"], "world_kept": aligned,
+                             "aligned_on": [] if align is None else align["aligned_on"],
+                             "cameras_added": [d for d in ext.device_ids if d not in old_ids],
+                             "cameras_moved": moved, "cameras_carried_over": carried, "cameras_dropped": dropped,
+                             "needs_confirm": bool(dropped) or world_reset,
+                             **({"warning": "; ".join(warnings)} if warnings else {})})
         with self._lock:
             self._ext = ext
             self._ext_summary = summary
-            self._ext_stale = False
+            self._intr_pending &= set(carried)            # solved phones use their new intrinsics
             self._calib = calib
-            self._floor_summary = None
+            if not aligned:
+                self._floor_summary = None
             self._refine_summary = None
             self._last_error = None
             has_floor = any(f.step == "floor" for d in self._devices.values() for f in d.frames)
@@ -507,31 +707,32 @@ class CalibrationSession:
 
     # ================================================================== world frame
     def set_floor_from_board(self) -> dict:
-        """World frame from the floor-step detections (board lying flat, printed side up)."""
+        """World frame from the floor-step detections (board lying flat, printed side up; when it was
+        laid down in several places, the most recent placement)."""
         self.flush()
         with self._lock:
             calib = copy.deepcopy(self._calib)
             frames = self._frames_for("floor")
         if calib is None:
             return self._fail("floor", "no extrinsic calibration yet")
-        obs, cam_ids = [], []
+        obs, times = [], []
         for did, lst in frames.items():
             cam = calib.by_device(did)
             if cam is None or not lst:
                 continue
             if lst[0][1].image_size != tuple(cam.image_size):
                 continue
-            c = [c.device_id for c in calib.cameras].index(did)
-            for _, det in lst:
+            c = calib.device_ids.index(did)
+            for t, det, _ in lst:
                 obs.append((c, det))
-            cam_ids.append(did)
+                times.append(t)
         if not obs:
             return self._fail("floor", "the floor board was not detected by any calibrated phone")
         K = [c.K for c in calib.cameras]
         D = [c.dist for c in calib.cameras]
         T_cw = [make_T(c.R, c.t) for c in calib.cameras]           # "ref" = the current world frame
         try:
-            T_w_board, info = estimate_static_board_pose(obs, K, D, T_cw)
+            T_w_board, info = estimate_static_board_pose(obs, K, D, T_cw, times=times)
         except ExtrinsicsError as e:
             return self._fail("floor", str(e))
         T_new_old = world_from_floor_board(T_w_board, self.board, self.floor_origin, self.board_thickness_m)
@@ -540,31 +741,51 @@ class CalibrationSession:
         new = transform_calibration(calib, T_new_old, world)
         heights = {c.device_id: float(c.center_w[2]) for c in new.cameras}
         summary = {"ok": True, "method": "board_floor", "rms_px": info["rms_px"], "views_used": info["views_used"],
-                   "views_total": info["views_total"], "cameras": [calib.cameras[i].device_id for i in info["cameras"]],
-                   "camera_heights_m": heights}
+                   "views_total": info["views_total"], "placements": info["placements"],
+                   "cameras": [calib.cameras[i].device_id for i in info["cameras"]], "camera_heights_m": heights}
+        warnings = []
+        if info["placements"] > 1:
+            warnings.append(f"the board was seen in {info['placements']} places: the most recent one is used "
+                            f"({info['views_used']} of {info['views_total']} views); Reset clears older floor frames")
+        elif info["views_used"] < 0.8 * info["views_total"]:
+            warnings.append(f"only {info['views_used']} of {info['views_total']} views agree on the board pose: "
+                            "did the board move?")
         if min(heights.values()) <= 0.0:
-            summary["warning"] = "a camera ended up below the floor: was the board lying printed side up?"
+            warnings.append("a camera ended up below the floor: was the board lying printed side up?")
+        if warnings:
+            summary["warning"] = "; ".join(warnings)
         with self._lock:
             self._calib = new
             self._floor_summary = _jsonable(summary)
         return _jsonable(summary)
 
-    def set_floor_from_points(self, foot_points_w: np.ndarray, foot_height_m: float = 0.0) -> dict:
-        """World frame from a plane fitted to ankle/heel points (current world coordinates, metres)."""
+    def set_floor_from_points(self, foot_points_w: np.ndarray, foot_height_m: float = 0.0,
+                              upright_deg: Mapping[str, float] | None = None) -> dict:
+        """World frame from a plane fitted to ankle/heel points (current world coordinates, metres).
+
+        The fit needs a rough "up": the current world's +Z after a floor step, otherwise the
+        phones' upright rotations (``upright_deg``: ``{device_id: upright_rotation_deg}`` from
+        STATUS, added to those received with uploads).
+        """
         with self._lock:
             calib = copy.deepcopy(self._calib)
+            upright = {d.device_id: d.upright_deg for d in self._devices.values() if d.upright_deg is not None}
+        for did, v in (upright_deg or {}).items():
+            theta = _finite(v)
+            if theta is not None:
+                upright[str(did).lower()] = theta % 360.0
         if calib is None:
             return self._fail("floor", "no calibration yet")
         pts = np.asarray(foot_points_w, np.float64).reshape(-1, 3)
+        up, hint = _up_hint(calib, upright, pts)
         try:
-            up = up_hint_from_cameras(calib.cameras, pts)
             origin = "keep" if calib.world.get("method") == "board_floor" else "centroid"
             T_new_old, info = world_from_floor_points(pts, up, origin=origin, foot_height_m=foot_height_m)
         except WorldFrameError as e:
             return self._fail("floor", str(e))
         world = {"method": "feet", "floor_z": 0.0, "foot_height_m": float(foot_height_m)}
         new = transform_calibration(calib, T_new_old, world)
-        summary = _jsonable({"ok": True, "method": "feet", **info,
+        summary = _jsonable({"ok": True, "method": "feet", "up_hint": hint, **info,
                              "camera_heights_m": {c.device_id: float(c.center_w[2]) for c in new.cameras}})
         with self._lock:
             self._calib = new
@@ -595,12 +816,22 @@ class CalibrationSession:
         with self._lock:
             return copy.deepcopy(self._calib)
 
-    def save(self, path: Path | None = None) -> Path:
+    def save(self, path: Path | None = None, force: bool = False) -> Path:
         """Write the current calibration (default ``data_dir/calibration.json``); an existing file is
-        first copied to ``data_dir/calibration_backups/calibration-<UTC time>.json``."""
-        calib = self.result()
+        first copied to ``data_dir/calibration_backups/calibration-<UTC time>.json``.
+
+        Raises ``RuntimeError`` (unless ``force``) while intrinsics computed in this session are not
+        in the result: saving would silently keep the old ones.
+        """
+        with self._lock:
+            calib = copy.deepcopy(self._calib)
+            stale = [self._devices[d].name for d in sorted(self._intr_pending, key=lambda d: self._devices[d].order)]
         if calib is None:
             raise RuntimeError("nothing to save: no calibration has been computed")
+        if stale and not force:
+            raise RuntimeError(f"the intrinsics of {', '.join(stale)} were recomputed but the calibration still has "
+                               "the old ones: compute the extrinsics again (or reset the intrinsics step to keep the "
+                               "old ones)")
         path = Path(path) if path is not None else self.data_dir / CALIBRATION_FILE_NAME
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
@@ -629,17 +860,9 @@ class CalibrationSession:
             return {"device_id": dev.device_id, "t_hub_ns": dev.last_t_hub_ns, "corners": list(dev.last_overlay),
                     "image_size": None if dev.image_size is None else list(dev.image_size)}
 
-    def _group_counts(self) -> tuple[int, int]:
-        if self._groups_cache is not None and self._groups_cache[0] == self._version:
-            return self._groups_cache[1], self._groups_cache[2]
-        frames = self._frames_for("extrinsics")
-        groups = group_synchronised(frames, self.group_tolerance_ns) if sum(map(len, frames.values())) else []
-        n, ns = len(groups), sum(1 for g in groups if g.static)
-        self._groups_cache = (self._version, n, ns)
-        return n, ns
-
     def status(self) -> dict:
-        """JSON-able progress for the dashboard."""
+        """JSON-able progress for the dashboard (cheap: the extrinsics group counts are those of the
+        last count in the thread pool, which follows new uploads within a fraction of a second)."""
         with self._lock:
             cams = {}
             for dev in sorted(self._devices.values(), key=lambda d: d.order):
@@ -677,11 +900,13 @@ class CalibrationSession:
                     "intrinsics": intr, "intrinsics_error": dev.intrinsics_error,
                     "intrinsics_rms_px": None if intr is None else intr["rms_px"],
                     "extrinsics_rms_px": None if cam is None else cam.extrinsics_rms_px,
-                    "has_hint": dev.K_hint is not None,
+                    "intrinsics_not_in_result": dev.device_id in self._intr_pending,
+                    "has_hint": dev.K_hint is not None, "upright_deg": dev.upright_deg,
                     "last": {"t_hub_ns": dev.last_t_hub_ns, "corners": dev.last_corners},
                     "hints": hints, "messages": list(dev.messages),
                 }
-            n_groups, n_static = self._group_counts()
+            self._kick_grouping()
+            _, n_groups, n_static, n_slot = self._groups
             calib = self._calib
             return _jsonable({
                 "step": self._step,
@@ -689,7 +914,7 @@ class CalibrationSession:
                 "pending": self._pending,
                 "cameras": cams,
                 "extrinsics": {**(self._ext_summary or {}), "groups_available": n_groups, "static_groups": n_static,
-                               "stale": self._ext_stale},
+                               "slot_groups": n_slot, "stale": bool(self._intr_pending)},
                 "floor": self._floor_summary,
                 "refine": self._refine_summary,
                 "world": None if calib is None else dict(calib.world),
