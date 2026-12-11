@@ -143,13 +143,30 @@ def windows(monkeypatch: pytest.MonkeyPatch):
     return FakeWinDLL.calls
 
 
+def _rcvbuf_limit() -> int | None:
+    """The largest ``SO_RCVBUF`` an unprivileged socket can get, where the OS caps it below the
+    hub's request: Linux ``net.core.rmem_max`` (e.g. 208 KiB on CI runners; ``getsockopt``
+    reports twice the value set). ``None`` where no such cap applies (Windows, macOS)."""
+    try:
+        return 2 * int(Path("/proc/sys/net/core/rmem_max").read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return None
+
+
 def test_udp_sockets_do_not_report_icmp_unreachable(windows) -> None:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    default_rcvbuf = probe.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+    probe.close()
     sock = make_udp_socket("127.0.0.1", 0)
     try:
         ioctls = [c for c in windows if c[1] == "WSAIoctl"]
         assert [(c[0], c[2], c[3], c[4], c[5]) for c in ioctls] == [
             ("ws2_32", sock.fileno(), SIO_UDP_CONNRESET, 0, 4), ("ws2_32", sock.fileno(), SIO_UDP_NETRESET, 0, 4)]
-        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) >= 1 << 20 and not sock.getblocking()
+        # the receive buffer is raised to 4 MiB, or as far as the OS allows
+        rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        limit = _rcvbuf_limit()
+        assert rcvbuf >= (1 << 20 if limit is None else min(1 << 20, limit, max(limit, default_rcvbuf)))
+        assert not sock.getblocking()
     finally:
         sock.close()
 

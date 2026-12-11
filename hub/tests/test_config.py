@@ -143,7 +143,8 @@ def test_data_dir_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     # data_dir inside an explicit config file is honoured (below --data-dir and the env var)
     monkeypatch.delenv("KIFIVE_DATA_DIR")
     f = tmp_path / "x.toml"
-    f.write_text(f'data_dir = "{tmp_path / "fromfile"}"\n[hub]\nname = "n"\n')
+    # a TOML literal string: a Windows path's backslashes are not escapes there
+    f.write_text(f"data_dir = '{tmp_path / 'fromfile'}'\n[hub]\nname = \"n\"\n")
     assert load_config(f).data_dir == tmp_path / "fromfile"
     assert load_config(f, data_dir=tmp_path / "cli").data_dir == tmp_path / "cli"
     monkeypatch.setenv("KIFIVE_CONFIG", str(f))
