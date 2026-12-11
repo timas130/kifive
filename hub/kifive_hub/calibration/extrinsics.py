@@ -38,9 +38,9 @@ Pipeline (verified on synthetic data in docs/research/calib-camera2.md, section 
    thresholds (a camera's residuals are judged against its own residual distribution, not one
    dominated by the other cameras) and a second pass runs. If a camera would keep fewer than a
    quarter of its views it is re-initialised by resection and the first pass repeated; a camera
-   that still keeps none is an error that names it and says why, one that keeps a few gets a
-   warning. The metric scale comes from the board geometry; the gauge is the reference camera at
-   identity.
+   that still keeps none is an error that names it and says why, one that keeps fewer than half
+   gets a warning (as do views left out in step 5). The metric scale comes from the board
+   geometry; the gauge is the reference camera at identity.
 
 Everything here is expressed in the reference camera frame (``T_cam_ref``); ``world.py`` moves
 it to the floor frame.
@@ -100,9 +100,10 @@ SLOT_TOLERANCE_NS = 40_000_000
 CONSISTENCY_ROT_DEG = 10.0
 CONSISTENCY_TRANS_M = 0.10
 CONSISTENCY_TRANS_REL = 0.05
-#: What to do about a camera whose views disagree with the other cameras' (appended to errors).
-_RECAPTURE_HINT = ("several boards in view, the board moving, or a wrong clock on this phone: hold one board "
-                   "still where this phone and another phone both see it, at a few more poses, and compute again")
+#: Why a camera's views can disagree with the other cameras' views of the same groups, and what
+#: to do about it (for error messages).
+_CAUSES = "several boards in view, the board moving during an upload slot, or a wrong clock on this phone"
+_ACTION = "hold one board still where this phone and another phone both see it, at a few more poses, and compute again"
 
 
 class ExtrinsicsError(RuntimeError):
@@ -400,7 +401,8 @@ def _pairwise(poses: list[list[BoardPose | None]]) -> tuple[dict, np.ndarray]:
     return rel, count
 
 
-def _spanning_tree(rel: dict, count: np.ndarray, ref: int, labels: Sequence[str] | None = None) -> list[np.ndarray]:
+def _spanning_tree(rel: dict, count: np.ndarray, ref: int, labels: Sequence[str] | None = None,
+                   filtered: bool = False) -> list[np.ndarray]:
     C = count.shape[0]
     W = np.where(count > 0, 1.0 / np.maximum(count, 1e-9), 0.0)
     mst = minimum_spanning_tree(csr_matrix(W))
@@ -408,9 +410,10 @@ def _spanning_tree(rel: dict, count: np.ndarray, ref: int, labels: Sequence[str]
     order, pred = breadth_first_order(mst, ref, directed=False, return_predecessors=True)
     if len(order) < C:
         missing = sorted(set(range(C)) - set(order.tolist()))
-        names = missing if labels is None else [labels[c] for c in missing]
-        raise ExtrinsicsError(f"camera graph not connected: cameras {names} share no consistent board views with the "
-                              "reference camera (directly or through other cameras)")
+        names = ", ".join(str(c) if labels is None else labels[c] for c in missing)
+        raise ExtrinsicsError(f"camera graph not connected: cameras {names} share no board views with the reference "
+                              "camera, directly or through other cameras"
+                              + (" (once views that disagree with their group are left out)" if filtered else ""))
     T = [None] * C
     T[ref] = np.eye(4)
     for c in order[1:]:
@@ -580,6 +583,24 @@ def _resect(c: int, poses: list[list[BoardPose | None]], T_c_ref: Sequence[np.nd
     return robust_mean_T(cands)[0]
 
 
+def _no_consistent_views_message(lost: Sequence[int], multi: np.ndarray, labels: Sequence[str],
+                                 tol: tuple[float, float, float]) -> str:
+    """Error text for cameras none of whose views agrees with another camera's: the camera that
+    disagrees with the most other cameras is named as the likely culprit; cameras that shared
+    board poses only with lost cameras are mentioned as following from it."""
+    partners = {c: [o for o in range(multi.shape[0]) if o != c and (multi[c] & multi[o]).any()] for c in lost}
+    culprit = max(lost, key=lambda c: (len(partners[c]), int(multi[c].sum())))
+    msg = (f"camera {labels[culprit]}: none of its {int(multi[culprit].sum())} board views in synchronised groups "
+           f"agrees with the board pose seen by {', '.join(labels[o] for o in partners[culprit])} in the same group "
+           f"(they differ by more than {tol[0]:.0f} deg or {100 * tol[1]:.0f} cm + {100 * tol[2]:.0f} % of the "
+           f"distance) - likely causes: {_CAUSES}. To fix: {_ACTION}")
+    others = [c for c in lost if c != culprit]
+    if others:
+        msg += ("; without its views " + " and ".join(f"camera {labels[c]}" for c in others)
+                + " cannot be placed either (no consistent view shared with another camera)")
+    return msg
+
+
 def _initial_poses(poses: list[list[BoardPose | None]], ref: int, tol: tuple[float, float, float],
                    labels: Sequence[str], max_rounds: int = 4
                    ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, list[int]]:
@@ -593,9 +614,9 @@ def _initial_poses(poses: list[list[BoardPose | None]], ref: int, tol: tuple[flo
     has = np.array([[poses[c][f] is not None for f in range(F)] for c in range(C)], dtype=bool).reshape(C, F)
     multi = has & (has.sum(axis=0) >= 2)[None, :]          # views in groups with another camera
     active, keep_prev, resected = poses, None, []
-    for _ in range(max_rounds):
+    for rnd in range(max_rounds):
         rel, count = _pairwise(active)
-        T = _global_average(_spanning_tree(rel, count, ref, labels), rel, count, ref)
+        T = _global_average(_spanning_tree(rel, count, ref, labels, filtered=rnd > 0), rel, count, ref)
         keep = _consistent_views(poses, T, tol)
         for c in range(C):
             n_c = int(multi[c].sum())
@@ -609,17 +630,14 @@ def _initial_poses(poses: list[list[BoardPose | None]], ref: int, tol: tuple[flo
             T2 = list(T)
             T2[c] = T_alt
             keep2 = _consistent_views(poses, T2, tol)
-            if keep2.sum() > keep.sum():
+            # one view always fits a pose resected from it: adopt only a pose that two views confirm
+            if keep2.sum() > keep.sum() and keep2[c].sum() >= min(2, n_c):
                 T, keep = T2, keep2
                 if c not in resected:
                     resected.append(c)
         lost = [c for c in range(C) if multi[c].any() and not keep[c].any()]
         if lost:
-            c = lost[0]
-            raise ExtrinsicsError(
-                f"camera {labels[c]}: none of its {int(multi[c].sum())} board views in synchronised groups agrees "
-                f"with another camera's view of the same board pose (the board poses differ by more than "
-                f"{tol[0]:.0f} deg / {100 * tol[1]:.0f} cm + {100 * tol[2]:.0f} % of the distance): {_RECAPTURE_HINT}")
+            raise ExtrinsicsError(_no_consistent_views_message(lost, multi, labels, tol))
         if keep_prev is not None and np.array_equal(keep, keep_prev):
             break
         keep_prev = keep
@@ -754,6 +772,92 @@ def _rms(r: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.sum(r * r, axis=1)))) if r.size else 0.0
 
 
+# =============================================================================== outlier rejection
+@dataclass
+class _Selection:
+    """Observations kept after a bundle-adjustment pass (see :func:`_select_observations`)."""
+
+    obs: list[list[BoardDetection | None]]
+    views: np.ndarray                  # (C,) views per camera in the pass
+    kept: np.ndarray                   # (C,) views per camera kept
+    view_rms: dict[tuple[int, int], float]
+    corner_thr: np.ndarray             # (C,) px
+    view_thr: np.ndarray               # (C,) px
+    corners_out: int
+    groups_rejected: list[int]
+
+
+def _select_observations(obs: list[list[BoardDetection | None]], info: dict, frames: Sequence[int],
+                         k_sigma: float, floor_px: float, view_factor: float, view_floor_px: float,
+                         cap: float = 3.0) -> _Selection:
+    """Corner and view outliers of a bundle-adjustment pass, judged per camera.
+
+    Corner threshold of camera ``c``: ``max(floor_px, k_sigma * 1.4826 * m_c)`` with ``m_c`` the
+    median ``|r|`` of its own corners, capped at ``cap`` times the median over all corners. View
+    threshold: ``max(view_floor_px, view_factor * v_c)`` with ``v_c`` the median RMS of its own
+    views (over their inlier corners; a board that moved or a mis-synchronised frame makes all
+    corners of a view wrong), capped likewise. Per-camera thresholds keep a camera with larger
+    residuals (farther board, coarser image) from being judged against a residual distribution
+    dominated by the other cameras; the cap keeps a camera whose views do not fit at all (wrong
+    pose or intrinsics) from passing on its own terms. A view keeps its inlier corners if it has
+    at least 4; a group needs views of at least two cameras."""
+    C = len(obs)
+    r = info["r"]
+    rn = np.linalg.norm(r, axis=1)
+    cam = info["cam"]
+    med_all = float(np.median(rn)) if rn.size else 0.0
+    thr = np.full(C, float(floor_px))
+    for c in range(C):
+        m = cam == c
+        if m.any():
+            thr[c] = max(floor_px, k_sigma * 1.4826 * min(float(np.median(rn[m])), cap * med_all))
+    # The rows of a view are contiguous, cameras outer and frames inner (see _collect).
+    spans: dict[tuple[int, int], slice] = {}
+    k = 0
+    for c in range(C):
+        for f in frames:
+            o = obs[c][f]
+            if o is None or len(o) == 0:
+                continue
+            spans[(c, f)] = slice(k, k + len(o))
+            k += len(o)
+    view_rms, good = {}, {}
+    for (c, f), sl in spans.items():
+        g = rn[sl] < thr[c]
+        good[(c, f)] = g
+        view_rms[(c, f)] = _rms(r[sl][g]) if g.sum() >= 4 else _rms(r[sl])
+    vmed_all = float(np.median(list(view_rms.values()))) if view_rms else 0.0
+    vthr = np.full(C, float(view_floor_px))
+    for c in range(C):
+        vals = [v for (cc, _), v in view_rms.items() if cc == c]
+        if vals:
+            vthr[c] = max(view_floor_px, view_factor * min(float(np.median(vals)), cap * vmed_all))
+    F = len(obs[0]) if obs else 0
+    out: list[list[BoardDetection | None]] = [[None] * F for _ in range(C)]
+    n_out = 0
+    for (c, f), g in good.items():
+        n_out += int((~g).sum())
+        if view_rms[(c, f)] > vthr[c] or g.sum() < 4:
+            continue
+        o = obs[c][f]
+        out[c][f] = o if g.all() else o.subset(g)
+    rejected = []
+    for f in frames:
+        if sum(out[c][f] is not None for c in range(C)) < 2:
+            for c in range(C):
+                out[c][f] = None
+            rejected.append(f)
+    views = np.array([sum(obs[c][f] is not None for f in frames) for c in range(C)])
+    kept = np.array([sum(out[c][f] is not None for f in frames) for c in range(C)])
+    return _Selection(out, views, kept, view_rms, thr, vthr, n_out, rejected)
+
+
+def _min_keep(n_views: int, fraction: float) -> int:
+    """Fewest views a camera with ``n_views`` views must keep after outlier rejection before it is
+    considered to have lost (nearly) all of them."""
+    return min(n_views, max(1, math.ceil(fraction * n_views)))
+
+
 # =============================================================================== main entry
 def calibrate_extrinsics(groups: Sequence[SyncGroup | Mapping[str, BoardDetection]],
                          intrinsics: Mapping[str, tuple[np.ndarray, np.ndarray]],
@@ -761,13 +865,25 @@ def calibrate_extrinsics(groups: Sequence[SyncGroup | Mapping[str, BoardDetectio
                          min_corners: int = 6, max_pnp_rms_px: float = 2.0, refine_intrinsics: bool = False,
                          loss: str = "huber", f_scale_px: float = 1.0, max_nfev: int = 200,
                          reject_k_sigma: float = 3.0, reject_floor_px: float = 2.0,
-                         group_reject_factor: float = 4.0, group_reject_floor_px: float = 3.0) -> ExtrinsicsResult:
-    """Calibrate camera poses from synchronised board groups.
+                         group_reject_factor: float = 4.0, group_reject_floor_px: float = 3.0,
+                         consistency_rot_deg: float = CONSISTENCY_ROT_DEG,
+                         consistency_trans_m: float = CONSISTENCY_TRANS_M,
+                         consistency_trans_rel: float = CONSISTENCY_TRANS_REL,
+                         min_keep_fraction: float = 0.25, warn_keep_fraction: float = 0.5,
+                         names: Mapping[str, str] | None = None) -> ExtrinsicsResult:
+    """Calibrate camera poses from synchronised board groups (see the module docstring).
 
     ``groups``: :class:`SyncGroup` or plain ``{device_id: BoardDetection}`` mappings.
     ``intrinsics``: ``{device_id: (K, dist)}`` for every device. ``device_ids`` fixes the camera
     order (default: order of first appearance); ``ref`` (id or index, default the first camera) is
-    the gauge camera (identity pose).
+    the gauge camera (identity pose). ``consistency_*``: tolerances of the view consistency test;
+    ``min_keep_fraction``: a camera keeping fewer of its views after outlier rejection is
+    re-initialised and the first pass repeated; one that then keeps none is an error, one that
+    keeps fewer than ``warn_keep_fraction`` gets a warning (``info["warnings"]``). ``names``: phone
+    names for messages.
+
+    Raises :class:`ExtrinsicsError` with a message naming the camera when a camera cannot be
+    placed (no usable views, no view consistent with another camera, disconnected camera graph).
     """
     gdets = [g.dets if isinstance(g, SyncGroup) else dict(g) for g in groups]
     if device_ids is None:
@@ -784,9 +900,11 @@ def calibrate_extrinsics(groups: Sequence[SyncGroup | Mapping[str, BoardDetectio
     missing = [d for d in device_ids if d not in intrinsics]
     if missing:
         raise ExtrinsicsError(f"no intrinsics for {missing}")
+    labels = [d if not names or not names.get(d) or names[d] == d else f"{names[d]} ({d})" for d in device_ids]
     ref_i = 0 if ref is None else (device_ids.index(ref) if isinstance(ref, str) else int(ref))
     K = [np.asarray(intrinsics[d][0], np.float64).reshape(3, 3) for d in device_ids]
     D = [np.asarray(intrinsics[d][1], np.float64).reshape(-1)[:5] for d in device_ids]
+    tol = (float(consistency_rot_deg), float(consistency_trans_m), float(consistency_trans_rel))
 
     obs: list[list[BoardDetection | None]] = [[None] * F for _ in range(C)]
     poses: list[list[BoardPose | None]] = [[None] * F for _ in range(C)]
@@ -804,11 +922,20 @@ def calibrate_extrinsics(groups: Sequence[SyncGroup | Mapping[str, BoardDetectio
             poses[c][f] = p
     n_views = [sum(o is not None for o in obs[c]) for c in range(C)]
     if min(n_views) == 0:
-        raise ExtrinsicsError("no usable board views for " + ", ".join(d for d, n in zip(device_ids, n_views) if n == 0))
+        raise ExtrinsicsError("no usable board views for " + ", ".join(lbl for lbl, n in zip(labels, n_views) if n == 0))
 
-    rel, count = _pairwise(poses)
-    T_tree = _spanning_tree(rel, count, ref_i)
-    T_c_ref = _global_average(T_tree, rel, count, ref_i)
+    # Initial poses from the views that agree with their groups; the others are left out.
+    T_c_ref, count, keep, resected = _initial_poses(poses, ref_i, tol, labels)
+    multi = [sum(poses[c][f] is not None for c in range(C)) >= 2 for f in range(F)]
+    inconsistent = np.zeros(C, dtype=int)
+    groups_rejected: list[int] = []
+    for f in range(F):
+        if multi[f] and keep[:, f].sum() < 2:
+            groups_rejected.append(f)
+        for c in range(C):
+            if poses[c][f] is not None and not keep[c, f]:
+                inconsistent[c] += int(multi[f])
+                obs[c][f] = poses[c][f] = None
 
     T_ref_b: dict[int, np.ndarray] = {}
     for f in range(F):
@@ -817,71 +944,90 @@ def calibrate_extrinsics(groups: Sequence[SyncGroup | Mapping[str, BoardDetectio
             T_ref_b[f] = _init_board_pose(cands)
     if not T_ref_b:
         raise ExtrinsicsError("no board pose was seen by two cameras")
-    # Single-camera groups add no constraint: drop them from the observations.
-    for f in range(F):
-        if f not in T_ref_b:
-            for c in range(C):
-                obs[c][f] = None
 
-    # Pass 1: robust BA on everything.
-    T_c, T_b, info1 = _bundle_adjust(obs, K, D, T_c_ref, T_ref_b, ref_i, loss, f_scale_px, refine_intrinsics, max_nfev)
-    init_rms = _rms(info1["r0"])
+    # Pass 1: robust BA on the consistent views. If a camera would lose (nearly) all of its views
+    # to the outlier tests, its pose is probably in a wrong minimum: re-initialise it by resection
+    # from its views and repeat the pass once.
+    reinit: list[int] = []
+    nfev = 0
+    for attempt in range(2):
+        T_c, T_b, info1 = _bundle_adjust(obs, K, D, T_c_ref, T_ref_b, ref_i, loss, f_scale_px, refine_intrinsics,
+                                         max_nfev)
+        nfev += info1["nfev"]
+        if attempt == 0:
+            init_rms = _rms(info1["r0"])
+        sel = _select_observations(obs, info1, sorted(T_b), reject_k_sigma, reject_floor_px, group_reject_factor,
+                                   group_reject_floor_px)
+        weak = [c for c in range(C) if sel.views[c] and sel.kept[c] < _min_keep(int(sel.views[c]), min_keep_fraction)]
+        if not weak or attempt == 1:
+            break
+        T_new = list(T_c)
+        for c in weak:
+            if c == ref_i:
+                continue
+            T_alt = _resect(c, poses, T_c, tol)
+            if T_alt is not None:
+                T_new[c] = T_alt
+                reinit.append(c)
+        if not reinit:
+            break
+        T_c_ref = T_new
+        T_ref_b = {f: _init_board_pose([(poses[c][f], inv_T(T_c_ref[c])) for c in range(C) if poses[c][f] is not None])
+                   for f in T_ref_b}
 
-    # Outliers: corners with large residuals, then whole groups (board moved / bad sync) with large RMS.
-    rn = np.linalg.norm(info1["r"], axis=1)
-    thr = max(reject_floor_px, reject_k_sigma * 1.4826 * float(np.median(rn)))
-    groups_rejected: list[int] = []
-    grp_rms = {f: _rms(info1["r"][info1["frm"] == f]) for f in T_b}
-    med_g = float(np.median(list(grp_rms.values())))
-    g_thr = max(group_reject_floor_px, group_reject_factor * med_g)
-    for f, v in grp_rms.items():
-        if v > g_thr:
-            groups_rejected.append(f)
-    obs2: list[list[BoardDetection | None]] = [[None] * F for _ in range(C)]
-    k = 0
-    n_out = 0
+    warnings = []
     for c in range(C):
-        for f in sorted(T_b):
-            o = obs[c][f]
-            if o is None:
-                continue
-            n = len(o)
-            good = rn[k:k + n] < thr
-            k += n
-            n_out += int((~good).sum())
-            if f in groups_rejected or good.sum() < 4:
-                continue
-            obs2[c][f] = o if good.all() else o.subset(good)
-    T_b2 = {}
-    for f, T in T_b.items():
-        if sum(obs2[c][f] is not None for c in range(C)) >= 2:
-            T_b2[f] = T
-        else:
-            for c in range(C):
-                obs2[c][f] = None
-            if f not in groups_rejected:
-                groups_rejected.append(f)
-    if not T_b2:
+        if not sel.views[c] or sel.kept[c] >= _min_keep(int(sel.views[c]), warn_keep_fraction):
+            continue
+        mine = [v for (cc, _), v in sel.view_rms.items() if cc == c]
+        others = [v for (cc, _), v in sel.view_rms.items() if cc != c]
+        detail = (f"median view RMS {float(np.median(mine)):.1f} px against a {sel.view_thr[c]:.1f} px threshold, "
+                  f"the other cameras {float(np.median(others)) if others else 0.0:.1f} px"
+                  + ("; re-initialising its pose from its own views did not help" if c in reinit else ""))
+        if sel.kept[c] == 0:
+            raise ExtrinsicsError(f"camera {labels[c]}: none of its {int(sel.views[c])} board views fits the solution "
+                                  f"({detail}) - likely causes: wrong intrinsics of this phone, {_CAUSES}. "
+                                  f"To fix: {_ACTION}")
+        warnings.append(f"camera {labels[c]}: only {int(sel.kept[c])} of its {int(sel.views[c])} board views fit "
+                        f"the solution ({detail})")
+    for c in range(C):
+        if inconsistent[c]:
+            warnings.append(f"camera {labels[c]}: {int(inconsistent[c])} of its {int(inconsistent[c] + keep[c].sum())} "
+                            "board views left out: they disagree with the other cameras' views of the same "
+                            "synchronised board pose (another board, or a board moving during the upload slot)")
+    groups_rejected += [f for f in sel.groups_rejected if f not in groups_rejected]
+    if not any(sel.obs[c][f] is not None for c in range(C) for f in T_b):
         raise ExtrinsicsError("all board groups were rejected as outliers")
+
+    # Pass 2 on the inliers.
+    T_b2 = {f: T for f, T in T_b.items() if any(sel.obs[c][f] is not None for c in range(C))}
     K2 = info1["K"] if refine_intrinsics else K
     D2 = info1["D"] if refine_intrinsics else D
-    T_c, T_b, info2 = _bundle_adjust(obs2, K2, D2, T_c, T_b2, ref_i, loss, f_scale_px, refine_intrinsics, max_nfev)
+    T_c, T_b, info2 = _bundle_adjust(sel.obs, K2, D2, T_c, T_b2, ref_i, loss, f_scale_px, refine_intrinsics, max_nfev)
     seen_after = set(info2["cam"].tolist())
-    lost = [device_ids[c] for c in range(C) if c not in seen_after]
-    if lost:
-        raise ExtrinsicsError(f"cameras {lost} lost all observations to outlier rejection")
+    lost = [c for c in range(C) if c not in seen_after]
+    if lost:                                       # cannot happen: every camera keeps a view above
+        raise ExtrinsicsError(f"camera {labels[lost[0]]}: no observations left after outlier rejection - likely "
+                              f"causes: {_CAUSES}. To fix: {_ACTION}")
 
     r = info2["r"]
     per_rms = {device_ids[c]: _rms(r[info2["cam"] == c]) for c in range(C)}
     per_n = {device_ids[c]: int(np.count_nonzero(info2["cam"] == c)) for c in range(C)}
+    per_views = {device_ids[c]: [int(sel.kept[c]), int(n_views[c])] for c in range(C)}
     return ExtrinsicsResult(
         device_ids=device_ids, ref_index=ref_i, T_cam_ref=T_c, K=list(info2["K"]), dist=list(info2["D"]),
         rms_px=_rms(r), per_camera_rms_px=per_rms, per_camera_obs=per_n, board_poses=T_b,
         groups_used=sorted(T_b), groups_rejected=sorted(groups_rejected), pair_counts=count, init_rms_px=init_rms,
-        outliers=n_pnp_out + n_out,
-        info={"nfev": info1["nfev"] + info2["nfev"], "outliers_pnp": n_pnp_out, "outliers_ba": n_out, "n_params": info2["n_params"], "n_obs": info2["n_obs"],
-              "corner_threshold_px": thr, "group_threshold_px": g_thr, "rms_pass1_px": _rms(info1["r"]),
-              "refined_intrinsics": bool(refine_intrinsics)},
+        outliers=n_pnp_out + sel.corners_out,
+        info={"nfev": nfev + info2["nfev"], "outliers_pnp": n_pnp_out, "outliers_ba": sel.corners_out,
+              "n_params": info2["n_params"], "n_obs": info2["n_obs"],
+              "corner_threshold_px": float(sel.corner_thr.max()), "group_threshold_px": float(sel.view_thr.max()),
+              "corner_threshold_per_camera_px": {device_ids[c]: float(sel.corner_thr[c]) for c in range(C)},
+              "view_threshold_per_camera_px": {device_ids[c]: float(sel.view_thr[c]) for c in range(C)},
+              "rms_pass1_px": _rms(info1["r"]), "refined_intrinsics": bool(refine_intrinsics),
+              "views_inconsistent": int(inconsistent.sum()), "per_camera_views": per_views,
+              "cameras_reinitialised": [device_ids[c] for c in sorted(set(resected) | set(reinit))],
+              "warnings": warnings},
     )
 
 

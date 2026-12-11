@@ -252,8 +252,11 @@ def test_grouping_stays_fast_when_the_board_rests():
     t_ref = time.perf_counter() - t0
     cache: dict = {}
     assert _key(group_synchronised(frames, cache=cache)) == _key(ref)
-    t0 = time.perf_counter()
-    again = group_synchronised(frames, cache=cache)                 # what the dashboard recount costs
-    t_new = time.perf_counter() - t0
+    # what the dashboard recount costs; best of 3, so one GC pause or busy CI core cannot decide it
+    t_new = float("inf")
+    for _ in range(3):
+        t0 = time.perf_counter()
+        again = group_synchronised(frames, cache=cache)
+        t_new = min(t_new, time.perf_counter() - t0)
     assert _key(again) == _key(ref)
     assert t_new * 5 < t_ref, (t_new, t_ref)

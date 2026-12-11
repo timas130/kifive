@@ -616,7 +616,8 @@ class CalibrationSession:
         groups = self._group({k: frames[k] for k in device_ids}, cache)
         try:
             ext = calibrate_extrinsics(groups, {k: (v[0], v[1]) for k, v in intr.items()}, device_ids=device_ids,
-                                       ref=ref, refine_intrinsics=refine_intrinsics)
+                                       ref=ref, refine_intrinsics=refine_intrinsics,
+                                       names={d: names.get(d) or d for d in device_ids})
         except ExtrinsicsError as e:
             return self._fail("extrinsics", str(e), groups=len(groups))
 
@@ -655,7 +656,7 @@ class CalibrationSession:
         def label(dids: list[str]) -> str:
             return ", ".join(names.get(d) or d for d in dids)
 
-        warnings = []
+        warnings = list(ext.warnings)                # views left out / cameras with few fitting views
         if align is not None and align["ambiguous"]:
             warnings.append(f"{label(align['common'])} no longer match the calibration in use and no two of them "
                             "agree, so it is unknown which phones moved: show the board to more phones that did not "

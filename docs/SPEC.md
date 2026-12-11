@@ -753,13 +753,27 @@ Steps (dashboard wizard; the same session code runs offline on saved frames):
    600 ms), so a hand-held board groups at every hold but a board swept between phones does not.
    Uploads without a slot are grouped when their effective capture times are within 15 ms
    (`calibration.group_tolerance_ms`), or when the board was still in both cameras over
-   overlapping intervals. Then: per camera solvePnP of the board (both IPPE solutions + LM, ambiguous
-   views flagged); robust pairwise relative poses; maximum spanning tree from the reference camera;
-   IRLS rotation averaging and a robust translation solve over all pairs; sparse bundle adjustment
-   (`scipy.optimize.least_squares`, Huber) over camera poses and board poses; corner and group
-   outlier rejection and a second BA pass (optionally also fx, fy, cx, cy, k1, k2:
-   `refine_intrinsics`); report per-camera RMS px. Phones without intrinsics are first calibrated
-   from their selected intrinsics views. The reference camera is `ref_device` or the first camera
+   overlapping intervals. Then: per camera solvePnP of the board (both IPPE solutions + LM,
+   ambiguous views flagged); robust pairwise relative poses; maximum spanning tree from the
+   reference camera; IRLS rotation averaging and a robust translation solve over all pairs, both
+   starting from the tree poses with Cauchy weights (kept only if they fit the pairs better than the
+   tree). View consistency: with these poses the views of one group must put the board at the same
+   pose (within 10 deg and 10 cm + 5 % of the camera-board distance, either IPPE solution); only the
+   largest agreeing set of views of each group is kept, because the grouping cannot tell apart
+   frames of different boards or board positions that share an upload slot (several boards in view,
+   a board moved within the slot, a phone with a wrong clock, boards left over from the intrinsics
+   step); the initialisation is repeated without the others, and a camera agreeing with fewer than
+   half of its groups is re-initialised by resection (its views against the other cameras' board
+   poses). Then sparse bundle adjustment (`scipy.optimize.least_squares`, Huber) over camera poses
+   and board poses; corner and view outlier rejection with per-camera thresholds (3 x 1.4826 x
+   median residual, >= 2 px; 4 x median view RMS, >= 3 px; each over the camera's own residuals,
+   capped at 3 x the all-camera median) and a second BA pass (optionally also fx, fy, cx, cy, k1,
+   k2: `refine_intrinsics`); a camera keeping fewer than a quarter of its views is re-initialised by
+   resection and the first pass repeated. A camera with no consistent view, or none that fits the
+   solution, fails the step with an error naming the phone, the likely causes and what to capture;
+   views left out and phones keeping fewer than half of their views are reported in the result's
+   `warning`. The result reports per-camera RMS px and views used (`per_camera_views`). Phones
+   without intrinsics are first calibrated from their selected intrinsics views. The reference camera is `ref_device` or the first camera
    (cameras are ordered as in the calibration in use, then by arrival).
    When a calibration is in use (calibration.json or an earlier result), the new solve is placed in
    its world through the phones that did not move: each shared phone implies the transform, and the

@@ -130,7 +130,8 @@ class CalibrationSession:
     def compute_intrinsics(self, device_id: str | None = None) -> dict: ...
     def compute_extrinsics(self, ref_device: str | None = None, refine_intrinsics: bool = False,
                            auto_intrinsics: bool = True, merge: bool = True) -> dict: ...
-        # summary: cameras_added/moved/carried_over/dropped, aligned_on, world_kept, needs_confirm, warning
+        # summary: cameras_added/moved/carried_over/dropped, aligned_on, world_kept, needs_confirm, warning,
+        #   per_camera_views, views_inconsistent, cameras_reinitialised
     def set_floor_from_board(self) -> dict: ...       # views_used, views_total, placements, warning
     def set_floor_from_points(self, foot_points_w: np.ndarray, foot_height_m: float = 0.0,
                               upright_deg: Mapping[str, float] | None = None) -> dict: ...
