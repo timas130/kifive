@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.SurfaceTexture
 import android.media.ImageReader
 import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import app.kifive.capture.camera.CameraController
@@ -16,7 +17,10 @@ import app.kifive.capture.core.messages.ModelStatus
 import app.kifive.capture.core.messages.PhoneMode
 import app.kifive.capture.core.messages.PhoneStats
 import app.kifive.capture.core.messages.PhoneStatus
+import app.kifive.capture.core.net.HubChoice
+import app.kifive.capture.core.pose.FrameSchedule
 import app.kifive.capture.core.pose.ModelMeta
+import app.kifive.capture.core.pose.ModelVariants
 import app.kifive.capture.core.protocol.Kfv1
 import app.kifive.capture.inference.OrtModelRunner
 import app.kifive.capture.inference.OrtSessions
@@ -25,6 +29,7 @@ import app.kifive.capture.models.ModelStore
 import app.kifive.capture.net.DiscoveredHub
 import app.kifive.capture.net.Discovery
 import app.kifive.capture.net.HubLink
+import app.kifive.capture.net.HubNetwork
 import app.kifive.capture.net.JpegUploader
 import app.kifive.capture.processing.FrameConfig
 import app.kifive.capture.processing.FrameProcessor
@@ -128,6 +133,10 @@ class CaptureController(private val context: Context, val settings: AppSettings)
     @Volatile private var lastCameraRequest: CameraController.Request? = null
     @Volatile private var activityStarted = false
     @Volatile private var previewTexture: SurfaceTexture? = null
+    /** The on-phone preview is on screen (not covered by Settings or the screen-off overlay). */
+    @Volatile private var previewVisible = false
+    @Volatile private var thermalStatus = PowerManager.THERMAL_STATUS_NONE
+    @Volatile private var lastResolveMs = 0L
     private var modelJob: Job? = null
     private var identifyJob: Job? = null
     private var persistedFocus: Float? = settings.current.focusLockDiopters
@@ -142,11 +151,18 @@ class CaptureController(private val context: Context, val settings: AppSettings)
         maybeAutoConnect(hubs)
     }
 
+    // sockets made before a (re)binding of the process still use the old network
+    private val hubNet = HubNetwork(context) {
+        link.resetSocket()
+        discovery.resetSocket()
+    }
+
     private val processor: FrameProcessor = FrameProcessor(object : FrameProcessor.Host {
         override val deviceId: Long get() = settings.current.deviceId
         override fun frameConfig(): FrameConfig = currentFrameConfig()
         override fun uprightDeg(): Double = upright.thetaDeg
         override fun metaCache(): FrameMetaCache = camera.metaCache
+        override fun hubClockOffsetNs(): Long? = link.hubClock.offsetNs
         override fun send(data: ByteArray, len: Int): Boolean = link.send(data, len)
         override fun onOverlay(frame: OverlayFrame?) { _overlay.value = frame }
         override fun onStats(stats: ProcStats) = _ui.update { it.copy(stats = stats) }
@@ -190,6 +206,7 @@ class CaptureController(private val context: Context, val settings: AppSettings)
     })
 
     init {
+        hubNet.start()
         link.start()
         processor.start()
         scope.launch { tickLoop() }
@@ -228,6 +245,11 @@ class CaptureController(private val context: Context, val settings: AppSettings)
         camera.stop() // drains the processor before the ImageReader closes (onReaderClosing)
         upright.stop()
         _overlay.value = null
+    }
+
+    /** The UI shows (true) or covers / blanks (false) the camera preview. */
+    fun setPreviewVisible(visible: Boolean) {
+        previewVisible = visible
     }
 
     fun setPreviewTexture(st: SurfaceTexture?) {
@@ -275,9 +297,10 @@ class CaptureController(private val context: Context, val settings: AppSettings)
     // hub connection
     // ---------------------------------------------------------------------------------------
 
+    /** Connect to a discovered hub (any thread: the first HELLO is sent off the caller's thread). */
     fun connectTo(hub: DiscoveredHub) {
         updateSettings { it.copy(lastHubId = hub.hubId, hubHost = "", autoConnect = true) }
-        setTarget(hub.udpAddress, hub.name, "http://${hostLiteral(hub.address)}:${hub.httpPort}")
+        scope.launch(Dispatchers.IO) { retarget(hub) }
     }
 
     /** Manual `host[:port]` entry; resolves in the background. */
@@ -288,12 +311,22 @@ class CaptureController(private val context: Context, val settings: AppSettings)
             return
         }
         updateSettings { it.copy(hubHost = text.trim(), autoConnect = true) }
+        resolveManual(hp, quiet = false)
+    }
+
+    /**
+     * Resolve a manual hub address in the background and target it; [quiet] = a periodic retry
+     * while the hub is unreachable (no message, and only when the address changed).
+     */
+    private fun resolveManual(hp: Pair<String, Int>, quiet: Boolean) {
+        lastResolveMs = SystemClock.elapsedRealtime()
         scope.launch(Dispatchers.IO) {
             try {
-                val addr = InetAddress.getByName(hp.first)
-                setTarget(InetSocketAddress(addr, hp.second), hp.first, "http://${hostLiteral(addr)}:${Kfv1.PORT_HTTP}")
+                val addr = InetSocketAddress(hubNet.resolve(hp.first), hp.second)
+                if (quiet && addr == link.target) return@launch
+                setTarget(addr, hp.first, "http://${hostLiteral(addr.address)}:${Kfv1.PORT_HTTP}")
             } catch (e: Exception) {
-                _ui.update { it.copy(message = "cannot resolve ${hp.first}: ${e.message}", link = LinkState.DISCONNECTED) }
+                if (!quiet) _ui.update { it.copy(message = "cannot resolve ${hp.first}: ${e.message}", link = LinkState.DISCONNECTED) }
             }
         }
     }
@@ -301,6 +334,7 @@ class CaptureController(private val context: Context, val settings: AppSettings)
     fun disconnect() {
         updateSettings { it.copy(autoConnect = false) }
         link.setTarget(null)
+        hubNet.detach()
         synchronized(this) {
             configured = false
             mode = PhoneMode.IDLE
@@ -315,6 +349,7 @@ class CaptureController(private val context: Context, val settings: AppSettings)
         return if (h.contains(':')) "[${h.substringBefore('%')}]" else h
     }
 
+    /** Target a hub and send HELLO. Does network I/O: never call on the main thread. */
     private fun setTarget(addr: InetSocketAddress, name: String, defaultHttp: String) {
         synchronized(this) {
             configured = false
@@ -322,6 +357,7 @@ class CaptureController(private val context: Context, val settings: AppSettings)
             httpBase = defaultHttp
             hubName = name
         }
+        hubNet.attach(addr.address)
         link.setTarget(addr)
         _ui.update {
             it.copy(link = LinkState.CONNECTING, hubName = name, hubAddress = "${addr.address.hostAddress}:${addr.port}", configured = false)
@@ -329,11 +365,32 @@ class CaptureController(private val context: Context, val settings: AppSettings)
         sendStatus(hello = true)
     }
 
+    /** Target a discovered hub without changing the settings (the caller is off the main thread). */
+    private fun retarget(hub: DiscoveredHub) =
+        setTarget(hub.udpAddress, hub.name, "http://${hostLiteral(hub.address)}:${hub.httpPort}")
+
+    /**
+     * Connect to the last (or the only) hub when it is discovered, and follow it to a new
+     * address when it went silent and now beacons from elsewhere ([HubChoice]). Called from the
+     * discovery thread and the tick loop.
+     */
     private fun maybeAutoConnect(hubs: List<DiscoveredHub>) {
         val s = settings.current
-        if (link.target != null || !s.autoConnect || s.hubHost.isNotBlank()) return
-        val hub = hubs.firstOrNull { it.hubId == s.lastHubId } ?: if (s.lastHubId.isEmpty() && hubs.size == 1) hubs[0] else null
-        hub?.let { connectTo(it) }
+        val target = link.target
+        val stale = target != null && link.silentForMs(SystemClock.elapsedRealtime()) > HUB_SILENT_MS
+        val seen = hubs.map { HubChoice.Seen(it.hubId, it.udpAddress == target) }
+        val i = HubChoice.pick(target != null, stale, s.autoConnect, s.hubHost.isNotBlank(), s.lastHubId, seen)
+        if (i < 0) return
+        if (target == null) connectTo(hubs[i]) else retarget(hubs[i])
+    }
+
+    /** No answer from the hub: look for it at a new address (its beacon, or the manual name again). */
+    private fun findHub(now: Long) {
+        maybeAutoConnect(discovery.current)
+        val s = settings.current
+        if (s.autoConnect && s.hubHost.isNotBlank() && now - lastResolveMs >= HUB_SILENT_MS) {
+            HostPort.parse(s.hubHost, Kfv1.PORT_UDP)?.let { resolveManual(it, quiet = true) }
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -468,16 +525,12 @@ class CaptureController(private val context: Context, val settings: AppSettings)
             }
         }
         val id = store.chooseVariant(requested, hubIndex, s.quantPref)
-        var local = store.find(id)
-        if (local == null) {
+        var found = store.find(id)
+        if (found == null) {
             val onHub = hubIndex.firstOrNull { it.id == id } ?: hubIndex.firstOrNull { it.id == requested }
             if (onHub != null && base != null) {
                 try {
-                    setModelUi { it.copy(id = onHub.id, message = "downloading", progress = 0f) }
-                    local = store.download(base, onHub) { stage, done, total ->
-                        val p = if (total > 0) done.toFloat() / total else null
-                        setModelUi { it.copy(message = "downloading $stage %.0f/%.0f MB".format(done / 1e6, total.coerceAtLeast(0) / 1e6), progress = p) }
-                    }
+                    found = download(base, onHub)
                 } catch (e: Exception) {
                     setModelUi { it.copy(busy = false, progress = null, message = "error: download of ${onHub.id} failed: ${e.message}") }
                     _ui.update { it.copy(localModels = store.listLocal()) }
@@ -485,11 +538,11 @@ class CaptureController(private val context: Context, val settings: AppSettings)
                     return
                 }
             } else {
-                local = store.find(requested)
+                found = store.find(requested)
             }
         }
         _ui.update { it.copy(localModels = store.listLocal(), hubModels = hubIndex) }
-        if (local == null) {
+        if (found == null) {
             setModelUi {
                 it.copy(busy = false, progress = null, message = "model $id not on this phone" +
                     if (base == null) " (connect to a hub or adb push it)" else " and not on the hub")
@@ -497,6 +550,7 @@ class CaptureController(private val context: Context, val settings: AppSettings)
             helloDirty = true
             return
         }
+        val local: ModelStore.LocalModel = found
         setModelUi { it.copy(id = local.meta.id, message = "verifying", progress = null) }
         if (!store.verify(local)) {
             setModelUi { it.copy(busy = false, message = "error: sha256 mismatch in ${local.dir.name} (re-download or re-push)") }
@@ -504,22 +558,69 @@ class CaptureController(private val context: Context, val settings: AppSettings)
             return
         }
         setModelUi { it.copy(message = if (s.backend == BackendPref.CPU) "creating CPU session" else "creating session (first QNN compile can take a minute)") }
+        fun create(m: ModelStore.LocalModel) = OrtModelRunner.create(sessions, m.meta, m.dir, m.cacheKey, s.backend, s.perfMode)
         try {
-            val runner = OrtModelRunner.create(sessions, local.meta, local.dir, local.cacheKey, s.backend, s.perfMode)
+            // Auto quantization: an fp32 model that does not compile for this SoC's NPU (no fp16
+            // on the HTP, also on SoCs missing from the table) is retried as its a16w8 variant
+            val retryQuantized = s.quantPref == QuantPref.AUTO && s.backend != BackendPref.CPU && !local.meta.isQuantized
+            var fp32Failure: String? = null
+            val runner = if (!retryQuantized) create(local) else ModelVariants.withQuantizedFallback(
+                load = {
+                    try {
+                        create(local).also { fp32Failure = it.fallbackReason }
+                    } catch (e: Exception) {
+                        fp32Failure = OrtSessions.describe(e)
+                        throw e
+                    }
+                },
+                onNpu = { it.backend == OrtSessions.BACKEND_QNN },
+                loadQuantized = {
+                    quantizedVariant(local.meta, base)?.let { q ->
+                        setModelUi { it.copy(id = q.meta.id, busy = true, progress = null, message = "${local.meta.id} failed on the NPU, trying ${q.meta.id}") }
+                        create(q)
+                    }
+                },
+            )
+            val meta = runner.meta
+            val detail = runner.detail + if (meta.id != local.meta.id) "; ${meta.id} because ${local.meta.id} failed on the NPU: $fp32Failure" else ""
             processor.setRunner(runner)
             setModelUi {
                 ModelUi(
-                    id = local.meta.id, loaded = true, busy = false, message = "", backend = runner.backend,
-                    detail = runner.detail, fallbackReason = runner.fallbackReason, layoutId = local.meta.layoutId,
-                    precision = local.meta.precision,
+                    id = meta.id, loaded = true, busy = false, message = "", backend = runner.backend,
+                    detail = detail, fallbackReason = runner.fallbackReason, layoutId = meta.layoutId,
+                    precision = meta.precision,
                 )
             }
-            Log.i(TAG, "model ${local.meta.id} ready: ${runner.detail}${runner.fallbackReason?.let { " (QNN fallback: $it)" } ?: ""}")
+            Log.i(TAG, "model ${meta.id} ready: $detail${runner.fallbackReason?.let { " (QNN fallback: $it)" } ?: ""}")
         } catch (e: Throwable) {
             Log.e(TAG, "cannot create sessions for ${local.meta.id}", e)
             setModelUi { it.copy(busy = false, loaded = false, message = "error: ${OrtSessions.describe(e)}") }
         }
         helloDirty = true
+    }
+
+    private fun download(base: String, meta: ModelMeta): ModelStore.LocalModel {
+        setModelUi { it.copy(id = meta.id, message = "downloading", progress = 0f) }
+        return store.download(base, meta) { stage, done, total ->
+            val p = if (total > 0) done.toFloat() / total else null
+            setModelUi { it.copy(message = "downloading $stage %.0f/%.0f MB".format(done / 1e6, total.coerceAtLeast(0) / 1e6), progress = p) }
+        }
+    }
+
+    /** The verified quantized variant of fp32 model [fp32] (on the phone, else downloaded from the hub), or null. */
+    private fun quantizedVariant(fp32: ModelMeta, base: String?): ModelStore.LocalModel? {
+        val id = ModelVariants.quantizedOf(fp32.id, store.listLocal().map { it.meta } + hubIndex) ?: return null
+        val q = store.find(id) ?: run {
+            val onHub = hubIndex.firstOrNull { it.id == id } ?: return null
+            if (base == null) return null
+            try {
+                download(base, onHub)
+            } catch (e: Exception) {
+                Log.w(TAG, "download of $id failed: ${e.message}")
+                return null
+            }
+        }
+        return q.takeIf { store.verify(it) }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -540,6 +641,7 @@ class CaptureController(private val context: Context, val settings: AppSettings)
     private fun tick() {
         val now = SystemClock.elapsedRealtime()
         val dev = deviceStatus.read()
+        thermalStatus = dev.thermalStatus
         val rx = link.lastRxMs
         val target = link.target
         val state = when {
@@ -548,11 +650,13 @@ class CaptureController(private val context: Context, val settings: AppSettings)
             now - rx <= 3000 -> LinkState.CONNECTED
             else -> LinkState.LOST
         }
-        if (state == LinkState.LOST && configured && now - rx > 5000) {
+        if (state == LinkState.LOST && configured && now - rx > HUB_SILENT_MS) {
             // the hub went away: announce ourselves again so a restarted hub re-configures us
             configured = false
             helloDirty = true
         }
+        val searching = if (target == null) settings.current.autoConnect else link.silentForMs(now) > HUB_SILENT_MS
+        if (searching) findHub(now)
         // listen for beacons (MulticastLock held) only while we have no working hub link
         if (state == LinkState.CONNECTED) {
             if (discovery.isRunning) discovery.stop()
@@ -639,20 +743,23 @@ class CaptureController(private val context: Context, val settings: AppSettings)
         val connected = link.target != null && configured
         val base = httpBase
         val url = if (connected && base != null) uploadUrl(base, s.deviceIdHex) else null
-        val runModel = when (m) {
-            PhoneMode.TRACK -> true
-            PhoneMode.CALIBRATE -> false
-            PhoneMode.IDLE, PhoneMode.PREVIEW -> s.localPreview
-        }
+        val runModel = FrameSchedule.runModel(m, s.localPreview, previewVisible)
+        val hot = thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
+        val fps = cameraInfo?.fps ?: s.fps
         return FrameConfig(
-            mode = m, runModel = runModel, sendFrames = m == PhoneMode.TRACK && connected,
+            mode = m, runModel = runModel, sendFrames = FrameSchedule.sendFrames(m, connected, runModel),
             calibIntervalMs = calibIntervalMs, previewIntervalMs = if (m == PhoneMode.PREVIEW && previewIntervalMs <= 0) 500 else previewIntervalMs,
             previewMaxWidth = previewMaxWidth, jpegQuality = jpegQuality, uploadUrl = url,
             timestampRealtime = cameraInfo?.timestampRealtime == true, detectorInterval = s.detectorInterval.coerceIn(1, 1000),
+            framePeriodNs = 1_000_000_000L / fps.coerceAtLeast(1),
+            emptySceneDetectorMs = FrameSchedule.emptySceneDetectorMs(m, hot),
+            minModelIntervalMs = FrameSchedule.minModelIntervalMs(m, hot),
         )
     }
 
     companion object {
         const val TAG = "kifive"
+        /** A hub silent for this long is looked for at a new address (and re-HELLOed). */
+        private const val HUB_SILENT_MS = 5000L
     }
 }

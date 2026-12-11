@@ -33,6 +33,8 @@ object Kfv1 {
     const val FLAG_PERSON = 1 shl 0
     const val FLAG_TS_REALTIME = 1 shl 1
     const val FLAG_ROTATED_CROP = 1 shl 2
+    /** capture_ts_ns was converted to the elapsedRealtime base from an UNKNOWN (uptime) sensor timestamp. */
+    const val FLAG_TS_CONVERTED = 1 shl 3
 
     /** Ports (SPEC 3). */
     const val PORT_UDP = 39500

@@ -216,5 +216,52 @@ std::string FormatConnectionString(const ConnectionConfig& Config)
 	return "Port=" + std::to_string(static_cast<unsigned>(Config.port)) + ";BindAddress=" + Config.bind_address;
 }
 
+std::string CanonicalIPv4(const std::string& Text)
+{
+	if (!IsValidIPv4(Text))
+	{
+		return std::string();
+	}
+	std::string Out;
+	unsigned Value = 0;
+	for (char C : Text)
+	{
+		if (C == '.')
+		{
+			Out += std::to_string(Value);
+			Out += '.';
+			Value = 0;
+		}
+		else
+		{
+			Value = Value * 10u + static_cast<unsigned>(C - '0');
+		}
+	}
+	Out += std::to_string(Value);
+	return Out;
+}
+
+bool SameEndpoint(const ConnectionConfig& A, const ConnectionConfig& B)
+{
+	if (A.port != B.port)
+	{
+		return false;
+	}
+	const std::string BindA = CanonicalIPv4(A.bind_address);
+	return !BindA.empty() && BindA == CanonicalIPv4(B.bind_address);
+}
+
+int FindReusableSource(const std::vector<ExistingSource>& Sources, const ConnectionConfig& Wanted)
+{
+	for (std::size_t I = 0; I < Sources.size(); ++I)
+	{
+		if (Sources[I].active && SameEndpoint(Sources[I].endpoint, Wanted))
+		{
+			return static_cast<int>(I);
+		}
+	}
+	return -1;
+}
+
 }  // namespace connection
 }  // namespace kifive

@@ -30,9 +30,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -66,7 +68,11 @@ import app.kifive.capture.processing.OverlayFrame
 import app.kifive.capture.system.DeviceStatus
 import kotlinx.coroutines.delay
 
-/** Root: permission gate, then the main screen or the settings. */
+/**
+ * Root: permission gate, then the main screen with the settings on top of it. The main screen
+ * (and its TextureView) stays composed under the settings, so opening them does not rebuild the
+ * camera session.
+ */
 @Composable
 fun KiFiveRoot(
     controller: CaptureController,
@@ -80,11 +86,16 @@ fun KiFiveRoot(
         PermissionScreen(requestPermission)
         return
     }
-    if (showSettings) {
-        androidx.activity.compose.BackHandler { showSettings = false }
-        SettingsScreen(controller, onBack = { showSettings = false })
-    } else {
-        MainScreen(controller, localNetworkDenied, requestPermission, onOpenSettings = { showSettings = true }, setDimmed = setDimmed)
+    Box(Modifier.fillMaxSize()) {
+        MainScreen(
+            controller, localNetworkDenied, requestPermission, onOpenSettings = { showSettings = true },
+            setDimmed = setDimmed, covered = showSettings,
+        )
+        if (showSettings) {
+            androidx.activity.compose.BackHandler { showSettings = false }
+            // an opaque surface that also keeps touches from reaching the preview below
+            Surface(Modifier.fillMaxSize()) { SettingsScreen(controller, onBack = { showSettings = false }) }
+        }
     }
 }
 
@@ -110,6 +121,7 @@ fun MainScreen(
     requestPermission: () -> Unit,
     onOpenSettings: () -> Unit,
     setDimmed: (Boolean) -> Unit,
+    covered: Boolean,
 ) {
     val ui by controller.ui.collectAsState()
     val overlay by controller.overlay.collectAsState()
@@ -120,6 +132,10 @@ fun MainScreen(
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
 
     LaunchedEffect(dark) { setDimmed(dark) }
+    DisposableEffect(dark, covered) {
+        controller.setPreviewVisible(!dark && !covered)
+        onDispose { controller.setPreviewVisible(false) }
+    }
     val cam = ui.camera
     val geometry = remember(cam, viewSize, displayRotation) {
         if (cam != null && viewSize.width > 0 && viewSize.height > 0) {
@@ -316,7 +332,8 @@ private fun StatusPanel(ui: UiState, name: String, deviceId: String) {
             " (pose ${st.poseMs.fmt(1)}, det ${st.detMs.fmt(1)})  drop ${st.dropped}"
         Text(perf, color = Color.White, fontSize = 11.sp, fontFamily = mono)
         val thermal = dev?.let { DeviceStatus.thermalLabel(it.thermalStatus) } ?: "?"
-        val thermalColor = if ((dev?.thermalStatus ?: 0) >= android.os.PowerManager.THERMAL_STATUS_SEVERE) Color(0xFFFF5252) else Color.White
+        val hot = (dev?.thermalStatus ?: 0) >= android.os.PowerManager.THERMAL_STATUS_MODERATE
+        val thermalColor = if (hot) Color(0xFFFF5252) else Color.White
         Text(
             "model ${m.id.ifEmpty { "-" }} ${m.backend?.let { "[$it]" } ?: ""}  thermal $thermal  " +
                 "bat ${dev?.batteryPct ?: "?"}% ${dev?.batteryTempC?.fmt(1) ?: "?"}°C${if (dev?.charging == true) " chg" else ""}  id $deviceId",
@@ -327,6 +344,12 @@ private fun StatusPanel(ui: UiState, name: String, deviceId: String) {
             m.progress?.let { LinearProgressIndicator(progress = { it }, modifier = Modifier.fillMaxWidth()) }
         }
         m.fallbackReason?.let { Text("CPU fallback: $it", color = Color(0xFFFFB74D), fontSize = 11.sp) }
+        if (hot) {
+            Text(
+                "phone is hot ($thermal): detector and preview keypoints slowed down; use Screen off, a fan or 30 fps",
+                color = Color(0xFFFF8A65), fontSize = 11.sp,
+            )
+        }
         cam?.note?.let { Text(it, color = Color(0xFFFFB74D), fontSize = 11.sp) }
         st.lastUploadError?.let { Text("upload: $it", color = Color(0xFFFF8A65), fontSize = 11.sp) }
     }
@@ -419,5 +442,5 @@ fun PhoneMode.label(): String = wire.replaceFirstChar { it.uppercase() }
 /** Camera summary for the settings screen. */
 fun CameraController.CameraInfo.summary(): String =
     "camera $cameraId${physicalId?.let { " (lens $it)" } ?: ""}: ${width}x$height @ $fps fps, sensor orientation $sensorOrientation°, " +
-        "timestamps ${if (timestampRealtime) "REALTIME" else "UNKNOWN"}, manual sensor ${if (hasManualSensor) "yes" else "no"}" +
+        "timestamps ${if (timestampRealtime) "REALTIME" else "UNKNOWN (converted to elapsedRealtime)"}, manual sensor ${if (hasManualSensor) "yes" else "no"}" +
         (intrinsicsHint?.let { " , K hint fx=%.1f fy=%.1f cx=%.1f cy=%.1f".format(it[0], it[1], it[2], it[3]) } ?: "")

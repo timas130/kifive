@@ -16,9 +16,10 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * HTTP JPEG uploads to the hub (SPEC 5: `POST /api/phones/{device_id}/frame`): calibration
  * frames, preview frames and snapshots, in the raw sensor orientation, with the capture
- * metadata in `X-KF-*` headers. The NV21 buffer comes from a small pool owned by this class;
- * encoding and the HTTP request run on one background thread, and a new job is dropped while
- * the previous one is still running (never queue frames behind a slow network).
+ * metadata in `X-KF-*` headers (`X-KF-Slot` for calibration frames taken on the hub-time slot
+ * grid). The NV21 buffer comes from a small pool owned by this class; encoding and the HTTP
+ * request run on one background thread, and a new job is dropped while the previous one is
+ * still running (never queue frames behind a slow network).
  */
 class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
 
@@ -35,6 +36,8 @@ class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
         val exposureNs: Long,
         val skewNs: Long,
         val seq: Long,
+        /** Hub-time calibration slot (`X-KF-Slot`, synchronised calibration uploads), or null. */
+        val slot: Long? = null,
     )
 
     private val pool = ArrayBlockingQueue<ByteArray>(poolSize)
@@ -110,6 +113,7 @@ class JpegUploader(poolSize: Int = 2, maxBytes: Int = 4096 * 3072 * 3 / 2) {
             setRequestProperty("X-KF-Skew", job.skewNs.toString())
             setRequestProperty("X-KF-Seq", job.seq.toString())
             setRequestProperty("X-KF-Kind", job.kind.wire)
+            job.slot?.let { setRequestProperty("X-KF-Slot", it.toString()) }
         }
         try {
             conn.outputStream.use { it.write(body) }

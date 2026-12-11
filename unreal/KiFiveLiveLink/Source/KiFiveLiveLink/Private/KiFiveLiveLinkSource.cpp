@@ -1,9 +1,9 @@
 // KiFiveLiveLinkSource.cpp - see KiFiveLiveLinkSource.h.
 //
-// Engine APIs used here are the ones verified in docs/research/ue-livelink.md for UE 5.5-5.7
-// (ILiveLinkSource, ILiveLinkClient::Push*_AnyThread / RemoveSubject_AnyThread, FLiveLink*Data,
-// FUdpSocketBuilder, FSocket::Wait/RecvFrom, FRunnableThread). Assumptions not covered by the research
-// are marked [U] (FInternetAddr::ToString, the "IPAddress.h" / "Roles/LiveLinkBasicRole.h" paths).
+// Engine APIs used here are the ones in docs/research/ue-livelink.md (ILiveLinkSource,
+// ILiveLinkClient::Push*_AnyThread / RemoveSubject_AnyThread / HasSourceBeenAdded, FLiveLink*Data,
+// FUdpSocketBuilder, FSocket::Wait/RecvFrom, FInternetAddr::ToString(bool), FRunnableThread::Create,
+// TSharedFromThis::AsWeak / TWeakPtr::Pin), checked against the engine source of 5.5, 5.6 and 5.7.
 #include "KiFiveLiveLinkSource.h"
 
 #include "KiFiveLiveLinkModule.h"
@@ -15,15 +15,19 @@
 #include "HAL/PlatformTime.h"
 #include "HAL/RunnableThread.h"
 #include "ILiveLinkClient.h"
-#include "IPAddress.h"                  // [U] FInternetAddr (Sockets/Public)
+#include "IPAddress.h"
 #include "Interfaces/IPv4/IPv4Address.h"
 #include "LiveLinkTypes.h"
 #include "Misc/ScopeLock.h"
 #include "Roles/LiveLinkAnimationRole.h"
 #include "Roles/LiveLinkAnimationTypes.h"
-#include "Roles/LiveLinkBasicRole.h"    // [U] ULiveLinkBasicRole, next to LiveLinkAnimationRole.h
+#include "Roles/LiveLinkBasicRole.h"
 #include "SocketSubsystem.h"
 #include "Sockets.h"
+
+#include "KiFiveConnection.h"
+
+#include <vector>
 
 #define LOCTEXT_NAMESPACE "KiFiveLiveLinkSource"
 
@@ -41,6 +45,19 @@ constexpr double MinSubjectTimeoutSeconds = 0.5;
 
 FString ToFString(const std::string& Text) { return FString(UTF8_TO_TCHAR(Text.c_str())); }
 FName ToFName(const std::string& Text) { return FName(UTF8_TO_TCHAR(Text.c_str())); }
+std::string ToStdString(const FString& Text) { return std::string(TCHAR_TO_UTF8(*Text)); }
+
+kifive::connection::ConnectionConfig MakeEndpoint(int32 Port, const FString& BindAddress)
+{
+	kifive::connection::ConnectionConfig Endpoint;
+	Endpoint.port = static_cast<uint16>(FMath::Clamp(Port, 1, 65535));
+	Endpoint.bind_address = ToStdString(BindAddress.TrimStartAndEnd());
+	return Endpoint;
+}
+
+/** Every KiFive source added to a Live Link client; weak, Live Link owns them. Pruned on insertion. */
+FCriticalSection AddedSourcesLock;
+TArray<TWeakPtr<FKiFiveLiveLinkSource>> AddedSources;
 }  // namespace KiFiveLiveLinkSourcePrivate
 
 FKiFiveLiveLinkSource::FKiFiveLiveLinkSource(int32 InPort, const FString& InBindAddress)
@@ -68,7 +85,43 @@ void FKiFiveLiveLinkSource::ReceiveClient(ILiveLinkClient* InClient, FGuid InSou
 {
 	Client = InClient;
 	SourceGuid = InSourceGuid;
+	{
+		using namespace KiFiveLiveLinkSourcePrivate;
+		FScopeLock Lock(&AddedSourcesLock);
+		AddedSources.RemoveAll([](const TWeakPtr<FKiFiveLiveLinkSource>& Added) { return !Added.IsValid(); });
+		AddedSources.Add(AsWeak());
+	}
 	StartReceiver();
+}
+
+TSharedPtr<FKiFiveLiveLinkSource> FKiFiveLiveLinkSource::FindActiveSource(const ILiveLinkClient& InClient, int32 InPort, const FString& InBindAddress)
+{
+	using namespace KiFiveLiveLinkSourcePrivate;
+	TArray<TSharedPtr<FKiFiveLiveLinkSource>> Sources;
+	{
+		FScopeLock Lock(&AddedSourcesLock);
+		for (const TWeakPtr<FKiFiveLiveLinkSource>& Added : AddedSources)
+		{
+			if (TSharedPtr<FKiFiveLiveLinkSource> Source = Added.Pin())
+			{
+				Sources.Add(MoveTemp(Source));
+			}
+		}
+	}
+
+	std::vector<kifive::connection::ExistingSource> Candidates;
+	Candidates.reserve(static_cast<std::size_t>(Sources.Num()));
+	for (const TSharedPtr<FKiFiveLiveLinkSource>& Source : Sources)
+	{
+		kifive::connection::ExistingSource Candidate;
+		Candidate.endpoint = Source->bRestartPending ? MakeEndpoint(Source->PendingPort, Source->PendingBindAddress)
+			: MakeEndpoint(Source->Port, Source->BindAddress);
+		// HasSourceBeenAdded is false once the source was removed (pending kill) from that client.
+		Candidate.active = !Source->bShutdownRequested.load() && InClient.HasSourceBeenAdded(Source);
+		Candidates.push_back(Candidate);
+	}
+	const int Index = kifive::connection::FindReusableSource(Candidates, MakeEndpoint(InPort, InBindAddress));
+	return Index >= 0 ? Sources[Index] : TSharedPtr<FKiFiveLiveLinkSource>();
 }
 
 void FKiFiveLiveLinkSource::InitializeSettings(ULiveLinkSourceSettings* Settings)
@@ -382,7 +435,7 @@ void FKiFiveLiveLinkSource::HandleDatagram(const uint8* Data, int32 Size, double
 	if (Now - LastSenderUpdateTime > 1.0)
 	{
 		LastSenderUpdateTime = Now;
-		const FString SenderText = Sender.ToString(false);  // [U] FInternetAddr::ToString(bool bAppendPort)
+		const FString SenderText = Sender.ToString(false);  // address without the port
 		FScopeLock Lock(&DiagnosticsLock);
 		LastSender = SenderText;
 	}

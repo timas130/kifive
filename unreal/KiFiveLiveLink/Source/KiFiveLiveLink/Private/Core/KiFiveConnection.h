@@ -16,10 +16,14 @@
 //    Unknown keys are ignored (forward compatibility). This also accepts Unreal's struct text
 //    export form, e.g. (BindAddress="0.0.0.0",Port=39600).
 //  * shorthands: "39600", "192.168.1.20", "192.168.1.20:39600".
+//
+// It also holds the endpoint comparison and the reuse rule of the "Add KiFive Live Link Source"
+// Blueprint node (FindReusableSource), so they can be tested without Unreal.
 #pragma once
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace kifive
 {
@@ -47,6 +51,37 @@ bool ParseConnectionString(const std::string& Text, ConnectionConfig& Out, std::
 
 /** Canonical ConnectionString, e.g. "Port=39600;BindAddress=0.0.0.0". */
 std::string FormatConnectionString(const ConnectionConfig& Config);
+
+/**
+ * Canonical text of a valid IPv4 address: decimal octets without leading zeros, which is how
+ * Unreal's FIPv4Address::Parse reads them ("010.0.0.001" -> "10.0.0.1"). Empty when Text is not a
+ * valid address (IsValidIPv4).
+ */
+std::string CanonicalIPv4(const std::string& Text);
+
+/**
+ * True when both configs name the same UDP endpoint: the same port and the same bind address
+ * (compared in canonical form). A config with an invalid bind address matches nothing.
+ */
+bool SameEndpoint(const ConnectionConfig& A, const ConnectionConfig& B);
+
+/** A KiFive source that already exists, as the "Add KiFive Live Link Source" node sees it. */
+struct ExistingSource
+{
+	/** Where the source listens, or where it is moving to after an endpoint change in its settings. */
+	ConnectionConfig endpoint;
+	/** In the Live Link client (added, not removed or pending kill) and not shutting down. */
+	bool active = false;
+};
+
+/**
+ * Reuse rule of the "Add KiFive Live Link Source" Blueprint node: the index of the first active
+ * source on Wanted's endpoint, or -1 when a new source has to be added. Live Link keeps sources
+ * until they are removed (across PIE sessions and level loads, and sources from the "+ Source" menu
+ * or a preset count too), and a second source on the same endpoint could never bind the port, so
+ * the node hands out the existing source instead of adding a duplicate.
+ */
+int FindReusableSource(const std::vector<ExistingSource>& Sources, const ConnectionConfig& Wanted);
 
 }  // namespace connection
 }  // namespace kifive

@@ -123,6 +123,9 @@ class ProtocolTest {
         b.stampSend(222)
         val pong = Kfv1.decode(b.bytes) as SyncPong
         assertEquals(SyncPong(0x0102030405060708L, 0xFFFF_FFFEL, -5, 111, 222), pong)
+        assertEquals(-5L, b.hubSendNs)
+        assertTrue(b.prepare(Kfv1.encodePing(SyncPing(seq = 1, tHubSendNs = 0x7123_4567_89AB_CDEFL)), 20, 0))
+        assertEquals(0x7123_4567_89AB_CDEFL, b.hubSendNs)
         b.setDeviceId(9)
         assertEquals(9L, ByteBuffer.wrap(b.bytes, 8, 8).order(ByteOrder.LITTLE_ENDIAN).long)
     }

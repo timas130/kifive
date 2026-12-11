@@ -5,7 +5,10 @@ import app.kifive.capture.core.protocol.Kfv1
 
 /** Per-frame capture metadata that goes into a FRAME next to the keypoints (SPEC 4.2). */
 data class CaptureInfo(
-    /** `Image.getTimestamp()`: start of exposure, phone clock. */
+    /**
+     * Start of exposure in the phone clock (`elapsedRealtimeNanos`, SPEC 2.2): `Image.getTimestamp()`,
+     * converted by [app.kifive.capture.core.sync.SensorClock] when the sensor timestamps are not REALTIME.
+     */
     val captureTsNs: Long,
     /** `SENSOR_EXPOSURE_TIME` of this frame, 0 if unknown. */
     val exposureNs: Long,
@@ -15,7 +18,12 @@ data class CaptureInfo(
     val imageH: Int,
     /** `SENSOR_INFO_TIMESTAMP_SOURCE == REALTIME`. */
     val timestampRealtime: Boolean,
-)
+    /** [captureTsNs] was converted from an UNKNOWN (uptime) sensor timestamp. */
+    val timestampConverted: Boolean = false,
+) {
+    /** Middle of exposure and of the rolling-shutter readout (SPEC 2.2 effective capture time). */
+    val effectiveTsNs: Long get() = captureTsNs + exposureNs / 2 + rollingSkewNs / 2
+}
 
 /** Builds FRAME packets from pipeline results (SPEC 4.2 / 4.7 step 7). */
 object FrameFactory {
@@ -24,6 +32,7 @@ object FrameFactory {
         if (result != null && result.person) f = f or Kfv1.FLAG_PERSON
         if (info.timestampRealtime) f = f or Kfv1.FLAG_TS_REALTIME
         if (result != null && result.person && result.uprightDeg % 360.0 != 0.0) f = f or Kfv1.FLAG_ROTATED_CROP
+        if (info.timestampConverted) f = f or Kfv1.FLAG_TS_CONVERTED
         return f
     }
 

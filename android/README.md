@@ -14,6 +14,10 @@ android/
       protocol/Kfv1.kt        KFV1 codec, all message types, floor(v+0.5) quantisation, DeviceId
       protocol/Kfll.kt        KFLL codec (only so every golden vector is checked here too)
       sync/PongBuilder.kt     allocation-free SYNC_PONG builder (recv/send stamps)
+      sync/SensorClock.kt     sensor timestamps -> elapsedRealtime (UNKNOWN/uptime source conversion)
+      sync/HubTimeEstimator.kt  hub clock from SYNC_PINGs (min one-way offset over 64 pings)
+      sync/CalibSlotPicker.kt   synchronised calibration uploads on the hub-time slot grid
+      net/HubRouting.kt       which local network carries hub traffic; auto-connect / follow the hub
       json/Json.kt            minimal JSON parser/writer (sorted keys, Python float repr)
       messages/Messages.kt    HELLO/STATUS, CONFIG, COMMAND, BEACON models, host[:port]
       layout/Layouts.kt       COCO-WholeBody-133 / Halpe-26 (identical to hub layouts.py)
@@ -26,7 +30,11 @@ android/
       pose/Pipeline.kt        TopDownPipeline (SPEC 4.7 steps 2-6) behind the ModelRunner interface
       pose/FrameFactory.kt    pipeline result + capture metadata -> FRAME
       pose/ModelMeta.kt       meta.json (SPEC 5.2), quantized variant ids
-      camera/CameraMath.kt    Camera2 intrinsics -> OpenCV, upright rotation from gravity, display mapping
+      pose/ModelVariants.kt   SoC -> HTP arch / fp16 table, a16w8 variant choice and NPU fallback
+      pose/FrameSchedule.kt   per-mode model / FRAME rules, empty-scene detector rate, thermal backoff
+      camera/CameraMath.kt    Camera2 intrinsics -> OpenCV, stream rect / tap-to-focus region,
+                              upright rotation from gravity, display mapping
+      camera/CameraSession.kt focus / exposure locks that survive session rebuilds, reopen backoff
     src/test/kotlin/...       JUnit 6 tests (golden vectors, pose2d fixtures, optional real model)
   app/    the Android app (package app.kifive.capture)
     src/main/kotlin/app/kifive/capture/
@@ -35,9 +43,10 @@ android/
       camera/FrameMetaCache.kt     exposure / rolling-shutter skew by SENSOR_TIMESTAMP
       inference/OrtSessions.kt     QNN HTP plugin EP + EP-context cache, CPU/XNNPACK fallback
       inference/OrtModelRunner.kt  ModelRunner on ORT (pinned outputs, direct buffers)
-      inference/SocInfo.kt         SoC -> HTP arch (v68 needs a16w8 models)
+      inference/SocInfo.kt         Build.SOC_* -> HTP facts (no fp16 on the HTP needs a16w8 models)
       models/ModelStore.kt         hub downloads (sha256), adb-pushed models, variant choice
       net/HubLink.kt               the one UDP socket, ping answers on the receive thread
+      net/HubNetwork.kt            binds hub traffic to the hub's Wi-Fi/Ethernet network, low-latency Wi-Fi lock
       net/Discovery.kt             BEACON listener on 39501 with a MulticastLock
       net/JpegUploader.kt          YuvImage JPEG + HTTP POST with X-KF-* headers
       processing/FrameProcessor.kt processing thread (latest-frame mailbox, never blocks the camera)
@@ -85,12 +94,18 @@ adb logcat -s kifive kifive.camera kifive.ort kifive.models kifive.udp kifive.pr
 2. Start the hub on the PC (same Wi-Fi). The phone listens for its beacon (UDP 39501) and
    connects automatically to the hub it used last (or to the only hub it sees). **Connect**
    also lists discovered hubs and accepts a manual `host[:port]` (UDP port, default 39500).
+   When the hub has been silent for 5 s the phone looks for it again: it follows the hub's
+   beacon (same `hub_id`) to a new address (new DHCP lease, PC moved from Wi-Fi to Ethernet)
+   and re-resolves a manually entered host name.
 3. The phone sends HELLO every second until the hub answers with CONFIG, then STATUS every
    second. The hub decides the mode (`idle` / `track` / `calibrate` / `preview`), camera size and
-   model. FRAME packets are only sent in `track` mode.
+   model. FRAME packets are sent in `track` mode, and in `preview` mode while the model runs
+   (Settings: *Run the model outside track mode*, on by default), so the hub's previews show
+   keypoints. In `idle` the model only runs while the preview is on the phone's screen.
 4. Mount the phone, then **Lock focus** (or tap the preview where the actor will be; the app
    focuses once and locks `LENS_FOCUS_DISTANCE`; the value is remembered and re-applied on every
-   start, so calibration stays valid). Exposure converges and locks automatically; if the
+   start, so calibration stays valid; locks and unlocks also survive camera session rebuilds,
+   and opening Settings does not restart the camera). Exposure converges and locks automatically; if the
    converged exposure is longer than 1/250 s it becomes a manual 1/250 s exposure with higher ISO
    (needs the MANUAL_SENSOR capability). Re-lock after changing the lighting.
 5. **Screen off** blacks the screen at minimum backlight (less heat); tap to wake.
@@ -99,6 +114,29 @@ adb logcat -s kifive kifive.camera kifive.ort kifive.models kifive.udp kifive.pr
 Upright rotation: by default the app quantises the gravity direction to 90° steps (with
 hysteresis), so a phone on its side gives crops in which the actor stands upright. Settings
 offer continuous angles or a fixed 0/90/180/270.
+
+Timing: every capture time sent to the hub (FRAME `capture_ts_ns`, `X-KF-Timestamp`) is on the
+`SystemClock.elapsedRealtimeNanos()` clock of the SYNC_PONGs. Cameras that report
+`SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN` stamp frames on the uptime clock, which stops in deep
+sleep; the app adds `elapsedRealtimeNanos() - nanoTime()` (re-measured every second) and sets
+FRAME flag bit3 `TS_CONVERTED` (bit1 `TS_REALTIME` stays 0). A HAL that reports UNKNOWN but
+stamps on the realtime clock is recognised (its stamps are later than the current uptime) and
+left unchanged.
+
+Calibration uploads: in `calibrate` mode each phone uploads at most one JPEG per hub-time slot
+`k = floor(hub_time / calib_interval + 0.5)` (hub time estimated from the SYNC_PINGs), the
+frame closest to the slot (within half a frame period), with header `X-KF-Slot: k`, so all
+phones sample the board at the same instant. A slot is skipped while the previous upload is
+still running. Before the first ping arrives a free-running timer is used (no `X-KF-Slot`).
+
+Network: while a hub is targeted, the app binds its traffic to the Wi-Fi (or Ethernet) network
+the hub is on (a studio router without internet otherwise loses to mobile data, which Android
+keeps as the default network) and holds a `WIFI_MODE_FULL_LOW_LATENCY` Wi-Fi lock (no power-save
+delay on the hub's pings).
+
+Camera errors: when the camera is disconnected or fails (camera service restart, another app
+taking it) while the app is in the foreground, it is reopened after 1, 2, 5, then every 10 s,
+and as soon as Android reports it available again.
 
 ## Models
 
@@ -114,16 +152,20 @@ The phone needs a model directory with `meta.json` (SPEC 5.2), `pose.onnx` and `
   adb push ~/kifive-data/models/rtmw-m-256 /sdcard/Android/data/app.kifive.capture/files/models/
   ```
   The files are sha256-verified once against `meta.json` before the first load.
-* **Quantized variants**: Snapdragon 888 / 778G (HTP v68) cannot compile fp32 graphs. Make the
-  a16w8 variant on the hub (`kifive-hub models quantize rtmw-m-256` -> `rtmw-m-256-a16w8`); with
-  "Quantized variant: Auto" the phone picks `<id>-a16w8` automatically on v68 SoCs (local or on
-  the hub). "Always" uses it everywhere (smaller and slightly faster; ~0.2 px median difference in the
-  model crop according to the hub's quantizer).
+* **Quantized variants**: SoCs without fp16 on the HTP (Snapdragon 888 / 778G = HTP v68, and the
+  Snapdragon 7 Gen 4) cannot compile fp32 graphs. Make the a16w8 variant on the hub
+  (`kifive-hub models quantize rtmw-m-256` -> `rtmw-m-256-a16w8`); with "Quantized variant: Auto"
+  the phone picks `<id>-a16w8` directly on the SoCs it knows (local or on the hub), and on any
+  other SoC retries with it when the fp32 model fails to compile for the NPU, keeping whichever
+  runs on the NPU (the status shows why). "Always" uses it everywhere (smaller and slightly
+  faster; ~0.2 px median difference in the model crop according to the hub's quantizer).
 
 Backends (Settings): **Auto** = QNN HTP, falling back to CPU (XNNPACK) with the reason shown in
 the status panel; **QNN HTP** = no fallback (an error is shown instead); **CPU**. The detector
 always runs on the CPU (XNNPACK); it runs on the first frame and every *detector interval*
-frames (default 30), otherwise the person box is tracked from the previous keypoints.
+frames (default 30), otherwise the person box is tracked from the previous keypoints. While
+nobody is in view it runs at most every 100 ms in `track` mode and every 250 ms in the other
+modes (frames in between are sent as "no person").
 
 ## Troubleshooting QNN
 
@@ -131,9 +173,11 @@ Watch `adb logcat -s kifive.ort onnxruntime`. The status line shows `[qnn-htp]` 
 session detail (Settings -> Model) and any fallback reason.
 
 * *"not a Qualcomm SoC" / "no QNN NPU device found"*: the QNN plugin only claims Snapdragon NPUs
-  (`Build.SOC_MANUFACTURER == "QTI"`). Other phones use the CPU.
+  (`Build.SOC_MANUFACTURER == "QTI"`; an empty / unknown `ro.soc.manufacturer` still tries the
+  plugin's NPU enumeration). Other phones use the CPU.
 * *"Failed to finalize QNN graph ... QNN_COMMON_ERROR_MEM_ALLOC"* on SM8350/SM7325: fp32 model on
-  HTP v68; use the a16w8 variant (see above).
+  HTP v68; with "Quantized variant: Auto" the app retries with the a16w8 variant if the hub (or
+  the phone) has it (see above).
 * *"User disabled CPU EP fallback but not all nodes are supported by QNN-EP"*: the model has
   dynamic shapes or unsupported ops; serve models made by `kifive-hub models fetch` (static batch).
 * Skel / FastRPC errors (messages mentioning `libQnnHtpV**Skel.so` or the DSP transport): the native
@@ -146,9 +190,10 @@ session detail (Settings -> Model) and any fallback reason.
   SoC, QNN and ORT versions; later starts only load it (much faster). To force a recompile:
   `adb shell run-as app.kifive.capture rm -r files/qnn_ctx`.
 * NaNs / garbage keypoints on 8 Elite (v79+): try the a16w8 model (fp16 overflow).
-* Thermal throttling (status shows `thermal moderate/SEVERE`): use the screen-off mode, a fan,
-  `sustained_high_performance` (default) or `balanced` performance mode, 30 fps, or a larger
-  detector interval.
+* Thermal throttling (status shows `thermal moderate/SEVERE`): from `moderate` on the app
+  slows the empty-scene detector 4x and runs the model at most ~15 fps outside `track` mode,
+  and shows a warning. Use the screen-off mode, a fan, `sustained_high_performance` (default) or
+  `balanced` performance mode, 30 fps, or a larger detector interval.
 * An `OrtException` during inference (e.g. HTP subsystem restart) drops the session and reloads
   the model automatically.
 

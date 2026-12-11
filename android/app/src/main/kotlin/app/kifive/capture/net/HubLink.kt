@@ -6,6 +6,7 @@ import app.kifive.capture.core.messages.HubCommand
 import app.kifive.capture.core.messages.HubConfig
 import app.kifive.capture.core.protocol.JsonMessage
 import app.kifive.capture.core.protocol.Kfv1
+import app.kifive.capture.core.sync.HubTimeEstimator
 import app.kifive.capture.core.sync.PongBuilder
 import java.io.IOException
 import java.net.DatagramPacket
@@ -20,8 +21,12 @@ import java.net.SocketTimeoutException
  *
  * SYNC_PING is answered **on the receive thread** right away: `t_phone_recv_ns` is taken
  * immediately after `receive()` returns and `t_phone_send_ns` immediately before `send()`,
- * both with `SystemClock.elapsedRealtimeNanos()` (the Camera2 REALTIME timestamp base).
- * CONFIG / COMMAND are handed to [Listener] (also on the receive thread; keep it short).
+ * both with `SystemClock.elapsedRealtimeNanos()` (the Camera2 REALTIME timestamp base). Each
+ * ping also feeds [hubClock] (the hub's time as the phone sees it, for synchronised calibration
+ * uploads). CONFIG / COMMAND are handed to [Listener] (also on the receive thread; keep it short).
+ *
+ * [send] may be called from any thread except the main thread (Android throws
+ * NetworkOnMainThreadException for a datagram to an address); it never throws.
  */
 class HubLink(deviceId: Long, private val listener: Listener) {
     interface Listener {
@@ -46,6 +51,13 @@ class HubLink(deviceId: Long, private val listener: Listener) {
     var sendErrors: Long = 0
         private set
 
+    /** The hub's clock estimated from its pings (reset when the target changes). */
+    val hubClock = HubTimeEstimator()
+
+    /** elapsedRealtime (ms) when the current target was set. */
+    @Volatile
+    private var targetSinceMs: Long = 0
+
     private val pong = PongBuilder(deviceId)
     @Volatile
     private var socket: DatagramSocket? = null
@@ -57,9 +69,17 @@ class HubLink(deviceId: Long, private val listener: Listener) {
 
     /** Point the link at a hub (resolved address) or disconnect (null). */
     fun setTarget(addr: InetSocketAddress?) {
+        if (addr != target) hubClock.reset()
         target = addr
         lastRxMs = 0
+        targetSinceMs = SystemClock.elapsedRealtime()
     }
+
+    /** ms since the hub last sent anything (or since the target was set, if it never did). */
+    fun silentForMs(nowMs: Long): Long = nowMs - (lastRxMs.takeIf { it != 0L } ?: targetSinceMs)
+
+    /** Drop the socket; the next send/receive opens a new one (on the network the process is bound to now). */
+    fun resetSocket() = recreate()
 
     @Synchronized
     fun start() {
@@ -105,6 +125,10 @@ class HubLink(deviceId: Long, private val listener: Listener) {
             if (sendErrors % 100 == 1L) Log.w(TAG, "send failed: ${e.message}")
             if (e is SocketException) recreate()
             false
+        } catch (e: RuntimeException) {
+            sendErrors++
+            Log.e(TAG, "send failed", e)
+            false
         }
     }
 
@@ -136,6 +160,7 @@ class HubLink(deviceId: Long, private val listener: Listener) {
                     if (pong.prepare(buf, len, tRecv)) {
                         pong.stampSend(SystemClock.elapsedRealtimeNanos())
                         s.send(DatagramPacket(pong.bytes, 0, pong.bytes.size, pkt.socketAddress))
+                        hubClock.addPing(pong.hubSendNs, tRecv)
                         pings++
                         lastRxMs = SystemClock.elapsedRealtime()
                         return@synchronized
@@ -155,7 +180,8 @@ class HubLink(deviceId: Long, private val listener: Listener) {
             } catch (_: SocketTimeoutException) {
                 // poll running flag
             } catch (e: IOException) {
-                if (running) {
+                // a socket closed by resetSocket() is simply replaced by the next ensureSocket()
+                if (running && !s.isClosed) {
                     Log.w(TAG, "receive failed: ${e.message}")
                     recreate()
                     SystemClock.sleep(200)

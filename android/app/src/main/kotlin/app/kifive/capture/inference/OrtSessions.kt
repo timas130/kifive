@@ -73,7 +73,7 @@ class OrtSessions(private val context: Context) {
     // ---------------------------------------------------------------------------------------
 
     private fun createQnn(modelFile: File, modelKey: String, perfMode: String): Created {
-        if (!SocInfo.isQualcomm) throw QnnUnavailableException("not a Qualcomm SoC (${SocInfo.socManufacturer})")
+        if (!SocInfo.mayHaveQnnNpu) throw QnnUnavailableException("not a Qualcomm SoC (${SocInfo.socManufacturer})")
         Ort.ensureQnnRegistered(nativeLibDir)
         val devices = env.epDevices.filter {
             it.epName == qnnEpName() && it.device.type == OrtHardwareDevice.OrtHardwareDeviceType.NPU

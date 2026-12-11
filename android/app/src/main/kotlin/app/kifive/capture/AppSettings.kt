@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 enum class BackendPref(val label: String) { AUTO("Auto"), QNN("QNN HTP"), CPU("CPU") }
 
 /** When to use a quantized (a16w8) model variant instead of the fp32 model. */
-enum class QuantPref(val label: String) { AUTO("Auto (HTP v68)"), ALWAYS("Always"), NEVER("Never") }
+enum class QuantPref(val label: String) { AUTO("Auto (when the NPU needs it)"), ALWAYS("Always"), NEVER("Never") }
 
 /** Upright rotation source (SPEC 4.7 step 2). */
 enum class RotationMode(val label: String, val fixedDeg: Int?) {
@@ -67,7 +67,10 @@ data class Settings(
     /** Remembered focus lock in diopters (re-applied on every camera start); null = not locked. */
     val focusLockDiopters: Float?,
     val autoLockFocus: Boolean,
-    /** Run the model and draw keypoints even when the hub has not put the phone in track mode. */
+    /**
+     * Run the model outside track mode: in preview mode (keypoints for the hub's previews, sent
+     * as FRAMEs) and in idle mode while the preview is on screen (keypoint overlay).
+     */
     val localPreview: Boolean,
 ) {
     val deviceIdHex: String get() = DeviceId.toHex(deviceId)

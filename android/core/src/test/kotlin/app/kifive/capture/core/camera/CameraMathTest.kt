@@ -69,6 +69,50 @@ class CameraMathTest {
         assertNull(Camera2Intrinsics.toOpenCv(FloatArray(5), null, crop, 1280, 720))
     }
 
+    @Test
+    fun streamRectAndTapToFocusRegion() {
+        // 16:9 stream of a 4:3 crop: only rows 388.5..2683.5 are visible
+        val crop = intArrayOf(0, 0, 4080, 3072)
+        val r = Camera2Intrinsics.streamRect(crop, 1280, 720)!!
+        assertEquals(0.0, r.left, 1e-9)
+        assertEquals(388.5, r.top, 1e-9)
+        assertEquals(4080.0, r.width, 1e-9)
+        assertEquals(2295.0, r.height, 1e-9)
+        assertEquals(1280.0 / 4080, r.scale, 1e-12)
+        // 1:1 stream: pillarbox, symmetric
+        val p = Camera2Intrinsics.streamRect(crop, 720, 720)!!
+        assertEquals(504.0, p.left, 1e-9)
+        assertEquals(0.0, p.top, 1e-9)
+        assertEquals(3072.0, p.width, 1e-9)
+        assertEquals(3072.0, p.height, 1e-9)
+        // zoomed crop region with an offset
+        val z = Camera2Intrinsics.streamRect(intArrayOf(1020, 768, 3060, 2304), 1280, 720)!!
+        assertEquals(1020.0, z.left, 1e-9)
+        assertEquals(768.0 + (1536 - 2040 / (16.0 / 9)) / 2, z.top, 1e-9)
+        assertNull(Camera2Intrinsics.streamRect(intArrayOf(0, 0, 0, 10), 1280, 720))
+
+        fun centre(b: IntArray) = doubleArrayOf(b[0] + b[2] / 2.0, b[1] + b[3] / 2.0)
+        fun contains(b: IntArray, x: Double, y: Double) = x >= b[0] && x <= b[0] + b[2] && y >= b[1] && y <= b[1] + b[3]
+        // a tap at 10 % of the raw image height is at sensor row 388.5 + 0.1 * 2295 = 618
+        val b = Camera2Intrinsics.focusRegion(crop, 1280, 720, 0.3, 0.1)!!
+        assertEquals(367, b[2])
+        assertEquals(b[2], b[3])
+        assertTrue(contains(b, 1224.0, 618.0), b.contentToString())
+        assertArrayEquals(doubleArrayOf(1224.0, 618.0), centre(b), 1.0)
+        // edges: the box stays inside the visible part of the crop
+        val top = Camera2Intrinsics.focusRegion(crop, 1280, 720, 0.0, 0.0)!!
+        assertEquals(0, top[0])
+        assertEquals(389, top[1])
+        val bottom = Camera2Intrinsics.focusRegion(crop, 1280, 720, 1.0, 1.0)!!
+        assertEquals(4080, bottom[0] + bottom[2])
+        assertEquals(2683, bottom[1] + bottom[3])
+        assertTrue(contains(bottom, 4080.0, 2683.0))
+        // pillarbox: x is mapped into columns 504..3576
+        val side = Camera2Intrinsics.focusRegion(crop, 720, 720, 0.5, 0.5)!!
+        assertArrayEquals(doubleArrayOf(2040.0, 1536.0), centre(side), 1.0)
+        assertTrue(Camera2Intrinsics.focusRegion(crop, 720, 720, 0.0, 0.5)!![0] >= 504)
+    }
+
     private val g = 9.81
 
     @Test

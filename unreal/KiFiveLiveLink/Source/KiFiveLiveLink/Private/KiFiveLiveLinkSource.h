@@ -42,12 +42,24 @@ struct FPropertyChangedEvent;
  *
  * Changing Port/BindAddress in the source settings restarts the receiver latently from Update(),
  * again without blocking.
+ *
+ * Every source registers itself (weakly) when it is added to a client, whether it came from the
+ * "+ Source" menu, a preset or Blueprint, so FindActiveSource can hand an existing source to the
+ * "Add KiFive Live Link Source" Blueprint node instead of adding a duplicate. It must therefore be
+ * owned by a shared pointer (MakeShared), as Live Link requires anyway.
  */
-class FKiFiveLiveLinkSource final : public ILiveLinkSource, public FRunnable
+class FKiFiveLiveLinkSource final : public ILiveLinkSource, public FRunnable, public TSharedFromThis<FKiFiveLiveLinkSource>
 {
 public:
 	FKiFiveLiveLinkSource(int32 InPort, const FString& InBindAddress);
 	virtual ~FKiFiveLiveLinkSource() override;
+
+	/**
+	 * Game thread. The KiFive source in InClient that listens on InPort/InBindAddress, or is moving to
+	 * it after a settings change: added to the client, not removed (pending kill) and not shutting
+	 * down. Null when there is none (kifive::connection::FindReusableSource).
+	 */
+	static TSharedPtr<FKiFiveLiveLinkSource> FindActiveSource(const ILiveLinkClient& InClient, int32 InPort, const FString& InBindAddress);
 
 	//~ Begin ILiveLinkSource interface
 	virtual void ReceiveClient(ILiveLinkClient* InClient, FGuid InSourceGuid) override;

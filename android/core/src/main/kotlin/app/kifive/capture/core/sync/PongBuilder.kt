@@ -55,6 +55,15 @@ class PongBuilder(deviceId: Long) {
     /** Stamp `t_phone_send_ns`; call immediately before sending [bytes]. */
     fun stampSend(tPhoneSendNs: Long) = putLong(36, tPhoneSendNs)
 
+    /** `t_hub_send_ns` of the last prepared ping (for [HubTimeEstimator]). */
+    val hubSendNs: Long get() = getLong(20)
+
+    private fun getLong(off: Int): Long {
+        var x = 0L
+        for (i in 7 downTo 0) x = (x shl 8) or (bytes[off + i].toLong() and 0xFF)
+        return x
+    }
+
     private fun putLong(off: Int, v: Long) {
         var x = v
         for (i in 0 until 8) {

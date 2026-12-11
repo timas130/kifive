@@ -5,6 +5,7 @@ import android.util.Log
 import app.kifive.capture.QuantPref
 import app.kifive.capture.core.json.Json
 import app.kifive.capture.core.pose.ModelMeta
+import app.kifive.capture.core.pose.ModelVariants
 import app.kifive.capture.inference.SocInfo
 import java.io.File
 import java.io.FileInputStream
@@ -215,21 +216,17 @@ class ModelStore(context: Context) {
 
     /**
      * The model id to load for a requested id: a quantized `<base>-a16w8` variant (local or on
-     * the hub) is preferred on HTP v68 SoCs, where fp32 graphs cannot be compiled (Auto), always
-     * (Always), or never (Never). Explicitly requested variants are kept.
+     * the hub) is preferred on SoCs without fp16 on the HTP, where fp32 graphs cannot be
+     * compiled (Auto; an fp32 model that still fails on the NPU is retried with the variant by
+     * the loader), always (Always), or never (Never). Explicitly requested variants are kept.
      */
     fun chooseVariant(requested: String, hubIndex: List<ModelMeta>, pref: QuantPref, soc: String = SocInfo.socModel): String {
-        val (base, precision) = ModelMeta.splitVariantId(requested)
-        if (precision != "fp32") return requested
         val wantQuant = when (pref) {
             QuantPref.NEVER -> false
             QuantPref.ALWAYS -> true
             QuantPref.AUTO -> SocInfo.needsQuantizedModel(soc)
         }
-        if (!wantQuant) return requested
-        val local = listLocal().map { it.meta }
-        val candidates = (local + hubIndex).filter { it.isQuantized && (it.baseId == base || ModelMeta.splitVariantId(it.id).first == base) }
-        return candidates.firstOrNull()?.id ?: requested
+        return ModelVariants.choose(requested, listLocal().map { it.meta } + hubIndex, wantQuant)
     }
 
     companion object {

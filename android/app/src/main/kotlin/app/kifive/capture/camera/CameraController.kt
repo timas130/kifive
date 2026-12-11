@@ -29,6 +29,8 @@ import android.util.Size
 import android.view.Surface
 import app.kifive.capture.ExposureMode
 import app.kifive.capture.core.camera.Camera2Intrinsics
+import app.kifive.capture.core.camera.LockIntent
+import app.kifive.capture.core.camera.ReopenBackoff
 import java.util.concurrent.Executor
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -45,7 +47,11 @@ import kotlin.math.roundToInt
  * * OIS / video stabilisation / distortion correction off, zoom ratio 1.0 (geometry stays fixed
  *   and matches LENS_INTRINSIC_CALIBRATION + LENS_DISTORTION, reported as hints).
  * * Focus: one-shot AF (or tap-to-focus) then locked with `CONTROL_AF_MODE_OFF` +
- *   `LENS_FOCUS_DISTANCE`; a remembered distance is re-applied on start.
+ *   `LENS_FOCUS_DISTANCE`; a remembered distance is re-applied on start. Focus and exposure
+ *   locks / unlocks are kept in a [LockIntent], so a session rebuild (preview attached or
+ *   detached, configure retry, reopen) restores them instead of the state at [start].
+ * * A camera that is disconnected or fails while it should run is reopened with a backoff
+ *   ([ReopenBackoff]) and as soon as `CameraManager` reports it available again.
  * * Exposure: AE converges, then locks (AE + AWB lock); a converged exposure longer than the
  *   maximum (default 1/250 s, against motion blur) becomes a manual exposure of that maximum with
  *   the ISO raised to keep the brightness (needs MANUAL_SENSOR); or fully manual.
@@ -169,6 +175,7 @@ class CameraController(private val context: Context, private val listener: Liste
         data class Manual(val exposureNs: Long, val iso: Int) : Exposure
     }
 
+    private var intent = LockIntent(focusDiopters = null, autoFocusScan = true)
     private var focus: Focus = Focus.Continuous
     private var exposure: Exposure = Exposure.Auto
     private var torch = false
@@ -179,6 +186,19 @@ class CameraController(private val context: Context, private val listener: Liste
     private var sessionStartMs = 0L
     private var frameCount = 0L
     private var autoFocusPending = false
+    private var reopenFailures = 0
+    private var reopenPending = false
+    private val reopenTask = Runnable { reopenNow() }
+
+    private val availability = object : CameraManager.AvailabilityCallback() {
+        override fun onCameraAvailable(cameraId: String) {
+            if (cameraId == openedId) reopenNow()
+        }
+    }
+
+    init {
+        manager.registerAvailabilityCallback(availability, handler)
+    }
 
     // ---------------------------------------------------------------------------------------
     // public API
@@ -191,6 +211,8 @@ class CameraController(private val context: Context, private val listener: Liste
         if (device != null && old != null && old.sessionKey() == r.sessionKey()) {
             applyLockSettings(old, r)
         } else {
+            intent = LockIntent(r.focusLockDiopters, r.autoLockFocus)
+            cancelReopen()
             closeInternal(notify = false)
             attempt = 0
             openInternal()
@@ -199,6 +221,7 @@ class CameraController(private val context: Context, private val listener: Liste
 
     fun stop() = handler.post {
         req = null
+        cancelReopen()
         closeInternal(notify = true)
     }
 
@@ -208,6 +231,7 @@ class CameraController(private val context: Context, private val listener: Liste
         preview = st
         // a camera is supposed to run (open or still opening): rebuild it with/without the preview
         if (req != null) {
+            cancelReopen()
             closeInternal(notify = false)
             attempt = 0
             openInternal()
@@ -222,18 +246,23 @@ class CameraController(private val context: Context, private val listener: Liste
 
     fun unlockFocus() = handler.post {
         if (focus == Focus.Fixed) return@post
+        intent = intent.withFocusUnlocked()
         focus = Focus.Continuous
+        autoFocusPending = false
         applyRequest()
     }
 
     fun lockExposure() = handler.post {
         val r = req ?: return@post
-        exposure = if (r.exposureMode == ExposureMode.MANUAL && hasManual()) manualFromRequest(r) else Exposure.Converging(now())
+        intent = intent.withExposureLocked(true)
+        exposure = exposureFor(r)
         applyRequest()
     }
 
     fun unlockExposure() = handler.post {
-        exposure = Exposure.Auto
+        val r = req ?: return@post
+        intent = intent.withExposureLocked(false)
+        exposure = exposureFor(r)
         applyRequest()
     }
 
@@ -244,7 +273,11 @@ class CameraController(private val context: Context, private val listener: Liste
     }
 
     fun release() {
-        handler.post { closeInternal(notify = true) }
+        manager.unregisterAvailabilityCallback(availability)
+        handler.post {
+            cancelReopen()
+            closeInternal(notify = true)
+        }
         thread.quitSafely()
         imageThread.quitSafely()
     }
@@ -307,7 +340,7 @@ class CameraController(private val context: Context, private val listener: Liste
                     if (gen != generation) return // a superseded open
                     device = null
                     closeInternal(notify = true)
-                    listener.onCameraError("camera disconnected (in use by another app?)")
+                    scheduleReopen("camera disconnected (in use by another app?)")
                 }
 
                 override fun onError(d: CameraDevice, error: Int) {
@@ -315,11 +348,19 @@ class CameraController(private val context: Context, private val listener: Liste
                     if (gen != generation) return
                     device = null
                     closeInternal(notify = true)
-                    listener.onCameraError("camera error $error")
+                    if (error == CameraDevice.StateCallback.ERROR_CAMERA_DISABLED) {
+                        listener.onCameraError("camera disabled by a device policy")
+                    } else {
+                        scheduleReopen("camera error $error")
+                    }
                 }
             })
         } catch (e: CameraAccessException) {
-            listener.onCameraError("cannot open camera: ${e.message}")
+            if (e.reason == CameraAccessException.CAMERA_DISABLED) {
+                listener.onCameraError("cannot open camera: ${e.message}")
+            } else {
+                scheduleReopen("cannot open camera: ${e.message}")
+            }
         } catch (e: SecurityException) {
             listener.onCameraError("camera permission denied")
         } catch (e: IllegalArgumentException) {
@@ -378,27 +419,63 @@ class CameraController(private val context: Context, private val listener: Liste
     private fun onSessionReady() {
         val r = req ?: return
         val c = chars ?: return
+        cancelReopen()
+        reopenFailures = 0
         sessionStartMs = now()
         frameCount = 0
         intrinsicsDone = false
         metaCache.clear()
         val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         val afOff = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(CameraMetadata.CONTROL_AF_MODE_OFF) == true
-        focus = when {
-            minFocus <= 0f -> Focus.Fixed
-            r.focusLockDiopters != null && afOff -> Focus.Locked(r.focusLockDiopters.coerceIn(0f, minFocus))
-            else -> Focus.Continuous
+        val f = intent.initialFocus(minFocus, afOff)
+        focus = when (f) {
+            LockIntent.InitialFocus.Fixed -> Focus.Fixed
+            is LockIntent.InitialFocus.Locked -> Focus.Locked(f.diopters)
+            is LockIntent.InitialFocus.Continuous -> Focus.Continuous
         }
-        autoFocusPending = focus == Focus.Continuous && r.autoLockFocus
-        exposure = when (r.exposureMode) {
-            ExposureMode.MANUAL -> if (hasManual()) manualFromRequest(r) else Exposure.Converging(now())
-            ExposureMode.AUTO_LOCK -> Exposure.Converging(now())
-            ExposureMode.AUTO -> Exposure.Auto
-        }
+        autoFocusPending = f is LockIntent.InitialFocus.Continuous && f.autoScan
+        exposure = exposureFor(r)
         applyRequest()
         info = buildInfo(null)
         listener.onCameraInfo(info!!)
         publishState(force = true)
+    }
+
+    /** The exposure state a session (or an exposure command) starts from: settings + [intent]. */
+    private fun exposureFor(r: Request): Exposure {
+        val configured = when (r.exposureMode) {
+            ExposureMode.MANUAL -> LockIntent.InitialExposure.MANUAL
+            ExposureMode.AUTO_LOCK -> LockIntent.InitialExposure.LOCK_WHEN_CONVERGED
+            ExposureMode.AUTO -> LockIntent.InitialExposure.CONTINUOUS
+        }
+        return when (intent.initialExposure(configured, hasManual())) {
+            LockIntent.InitialExposure.CONTINUOUS -> Exposure.Auto
+            LockIntent.InitialExposure.LOCK_WHEN_CONVERGED -> Exposure.Converging(now())
+            LockIntent.InitialExposure.MANUAL -> manualFromRequest(r)
+        }
+    }
+
+    /** The camera went away while it should run: open it again after a backoff, or once it is available again. */
+    private fun scheduleReopen(message: String) {
+        if (req == null) return
+        val delay = ReopenBackoff.delayMs(reopenFailures++)
+        reopenPending = true
+        handler.removeCallbacks(reopenTask)
+        handler.postDelayed(reopenTask, delay)
+        listener.onCameraError("$message; reopening in ${delay / 1000} s")
+    }
+
+    private fun reopenNow() {
+        if (!reopenPending) return
+        cancelReopen()
+        if (req == null || device != null) return
+        attempt = 0
+        openInternal()
+    }
+
+    private fun cancelReopen() {
+        reopenPending = false
+        handler.removeCallbacks(reopenTask)
     }
 
     private fun manualFromRequest(r: Request): Exposure.Manual {
@@ -415,11 +492,8 @@ class CameraController(private val context: Context, private val listener: Liste
         if (old.exposureMode != r.exposureMode || old.manualExposureNs != r.manualExposureNs ||
             old.manualIso != r.manualIso || old.maxExposureNs != r.maxExposureNs
         ) {
-            exposure = when (r.exposureMode) {
-                ExposureMode.MANUAL -> if (hasManual()) manualFromRequest(r) else Exposure.Converging(now())
-                ExposureMode.AUTO_LOCK -> Exposure.Converging(now())
-                ExposureMode.AUTO -> Exposure.Auto
-            }
+            intent = intent.copy(exposureLocked = null)
+            exposure = exposureFor(r)
             applyRequest()
         }
     }
@@ -543,14 +617,9 @@ class CameraController(private val context: Context, private val listener: Liste
         val c = chars ?: return
         val region = normalised?.let { (nx, ny) ->
             val crop = latestCrop ?: c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let { Rect(0, 0, it.width(), it.height()) }
-            crop?.let {
-                val half = (minOf(it.width(), it.height()) * 0.08).roundToInt().coerceAtLeast(1)
-                val cx = (it.left + nx.coerceIn(0.0, 1.0) * it.width()).roundToInt()
-                val cy = (it.top + ny.coerceIn(0.0, 1.0) * it.height()).roundToInt()
-                val x0 = (cx - half).coerceIn(it.left, it.right - 1)
-                val y0 = (cy - half).coerceIn(it.top, it.bottom - 1)
-                MeteringRectangle(x0, y0, minOf(2 * half, it.right - x0), minOf(2 * half, it.bottom - y0), MeteringRectangle.METERING_WEIGHT_MAX - 1)
-            }
+            // raw-image coordinates -> the part of the crop region this stream shows (letterbox / pillarbox)
+            crop?.let { Camera2Intrinsics.focusRegion(intArrayOf(it.left, it.top, it.right, it.bottom), size.width, size.height, nx, ny) }
+                ?.let { (x, y, w, h) -> MeteringRectangle(x, y, w, h, MeteringRectangle.METERING_WEIGHT_MAX - 1) }
         }
         focus = Focus.Scanning(now(), region)
         autoFocusPending = false
@@ -566,7 +635,9 @@ class CameraController(private val context: Context, private val listener: Liste
     private fun lockFocusAt(d: Float?) {
         val v = d ?: lastFocus ?: 0f
         val minFocus = chars?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-        focus = Focus.Locked(v.coerceIn(0f, maxOf(minFocus, 0f)))
+        val locked = v.coerceIn(0f, maxOf(minFocus, 0f))
+        intent = intent.withFocusLocked(locked)
+        focus = Focus.Locked(locked)
         applyRequest()
     }
 

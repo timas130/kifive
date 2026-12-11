@@ -3,6 +3,7 @@ package app.kifive.capture.core.camera
 import app.kifive.capture.core.geometry.Affine2
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -36,37 +37,66 @@ object Camera2Intrinsics {
      * @param crop `(left, top, right, bottom)` = `SCALER_CROP_REGION` in pre-correction coordinates
      *   (distortion correction OFF); `(0, 0, preCorrW, preCorrH)` without zoom
      */
-    fun toOpenCv(intr: FloatArray, lensDistortion: FloatArray?, crop: IntArray, outW: Int, outH: Int): OpenCv? {
-        if (intr.size < 5 || crop.size < 4 || outW <= 0 || outH <= 0) return null
-        if (intr.all { it == 0f }) return null // reported but not calibrated
-        val fx = intr[0].toDouble()
-        val fy = intr[1].toDouble()
-        val cx = intr[2].toDouble()
-        val cy = intr[3].toDouble()
-        val s = intr[4].toDouble()
+    /**
+     * The part of the crop region an `outW x outH` stream shows: the crop cropped further,
+     * centred, to the output's aspect ratio. [left]/[top]/[width]/[height] are in crop-region
+     * (active-array) pixels; output pixel = (array - (left, top)) * [scale].
+     */
+    class StreamRect(val left: Double, val top: Double, val width: Double, val height: Double, val scale: Double)
+
+    /** [StreamRect] of an `outW x outH` stream in `crop = (left, top, right, bottom)`, or null if degenerate. */
+    fun streamRect(crop: IntArray, outW: Int, outH: Int): StreamRect? {
+        if (crop.size < 4 || outW <= 0 || outH <= 0) return null
         val l = crop[0].toDouble()
         val t = crop[1].toDouble()
         val cw = (crop[2] - crop[0]).toDouble()
         val ch = (crop[3] - crop[1]).toDouble()
         if (cw <= 0 || ch <= 0) return null
         val outAspect = outW.toDouble() / outH
-        val scale: Double
-        val ox: Double
-        val oy: Double
-        if (outAspect > cw / ch) { // output wider than crop -> letterbox: full crop width
-            scale = outW / cw
-            ox = l
-            oy = t + (ch - cw / outAspect) / 2
+        return if (outAspect > cw / ch) { // output wider than crop -> letterbox: full crop width
+            StreamRect(l, t + (ch - cw / outAspect) / 2, cw, cw / outAspect, outW / cw)
         } else { // output narrower -> pillarbox: full crop height
-            scale = outH / ch
-            oy = t
-            ox = l + (cw - ch * outAspect) / 2
+            StreamRect(l + (cw - ch * outAspect) / 2, t, ch * outAspect, ch, outH / ch)
         }
-        val k = doubleArrayOf(fx * scale, fy * scale, (cx - ox) * scale - 0.5, (cy - oy) * scale - 0.5, s * scale)
+    }
+
+    fun toOpenCv(intr: FloatArray, lensDistortion: FloatArray?, crop: IntArray, outW: Int, outH: Int): OpenCv? {
+        if (intr.size < 5) return null
+        if (intr.all { it == 0f }) return null // reported but not calibrated
+        val r = streamRect(crop, outW, outH) ?: return null
+        val fx = intr[0].toDouble()
+        val fy = intr[1].toDouble()
+        val cx = intr[2].toDouble()
+        val cy = intr[3].toDouble()
+        val s = intr[4].toDouble()
+        val scale = r.scale
+        val k = doubleArrayOf(fx * scale, fy * scale, (cx - r.left) * scale - 0.5, (cy - r.top) * scale - 0.5, s * scale)
         val d = lensDistortion?.takeIf { it.size >= 5 }?.let {
             doubleArrayOf(it[0].toDouble(), it[1].toDouble(), it[3].toDouble(), it[4].toDouble(), it[2].toDouble())
         }
         return OpenCv(k, d)
+    }
+
+    /**
+     * Tap-to-focus metering rectangle `[x, y, w, h]` in crop-region (active-array) pixels for a
+     * point at normalised raw-image coordinates ([nx], [ny]) of an `outW x outH` stream: the
+     * point is mapped through the stream's [streamRect] (16:9 streams show only the middle 75 %
+     * of a 4:3 sensor's rows), the box is a square of [sizeFrac] x the shorter visible side,
+     * clamped to the visible part. Null if the geometry is degenerate.
+     */
+    fun focusRegion(crop: IntArray, outW: Int, outH: Int, nx: Double, ny: Double, sizeFrac: Double = 0.16): IntArray? {
+        val r = streamRect(crop, outW, outH) ?: return null
+        val x0 = ceil(r.left).toInt()
+        val y0 = ceil(r.top).toInt()
+        val x1 = floor(r.left + r.width).toInt()
+        val y1 = floor(r.top + r.height).toInt()
+        if (x1 <= x0 || y1 <= y0) return null
+        val cx = r.left + nx.coerceIn(0.0, 1.0) * r.width
+        val cy = r.top + ny.coerceIn(0.0, 1.0) * r.height
+        val size = floor(min(r.width, r.height) * sizeFrac + 0.5).toInt().coerceIn(1, min(x1 - x0, y1 - y0))
+        val left = floor(cx - size / 2.0 + 0.5).toInt().coerceIn(x0, x1 - size)
+        val top = floor(cy - size / 2.0 + 0.5).toInt().coerceIn(y0, y1 - size)
+        return intArrayOf(left, top, size, size)
     }
 }
 

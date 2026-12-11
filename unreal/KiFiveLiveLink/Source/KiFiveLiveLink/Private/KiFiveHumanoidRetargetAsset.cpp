@@ -1,11 +1,13 @@
 // KiFiveHumanoidRetargetAsset.cpp - Unreal glue around kifive::retarget::HumanoidRetargeter.
 //
-// Engine APIs: the ULiveLinkRetargetAsset virtuals and FBoneContainer::MakeCompactPoseIndex /
-// FCompactPose::operator[] are the ones verified in docs/research/ue-livelink.md 6.2. Assumed [U]
-// (long-standing engine API, not covered by the research): FBoneContainer::GetReferenceSkeleton(),
-// FReferenceSkeleton::GetNum/GetBoneName/GetParentIndex/GetRefBonePose, FCompactPoseBoneIndex::GetInt,
-// HashCombine/GetTypeHash, and that ULiveLinkRemapAsset::BuildPoseAndCurveFromBaseData is exported
-// (third-party subclasses of ULiveLinkRemapAsset such as Sony's mocopi plugin link against it).
+// Engine APIs (docs/research/ue-livelink.md 6.2), checked against the engine source of 5.5, 5.6 and
+// 5.7: the ULiveLinkRetargetAsset virtuals; FBoneContainer::GetReferenceSkeleton /
+// MakeCompactPoseIndex; FReferenceSkeleton::GetNum / GetBoneName / GetParentIndex / GetRefBonePose;
+// FCompactPose::operator[]; FCompactPoseBoneIndex::GetInt (AnimationCore, BoneIndices.h);
+// HashCombine / GetTypeHash. ULiveLinkRemapAsset::BuildPoseAndCurveFromBaseData is
+// LIVELINKANIMATIONCORE_API, and UHT exports the generated constructors of MinimalAPI classes, so the
+// subclass links from this module. FAnimNode_LiveLinkPose creates one retarget asset object per node
+// (NewObject in PreUpdate), so the per-instance cache below is never shared between nodes.
 #include "KiFiveHumanoidRetargetAsset.h"
 
 #include "KiFiveLiveLinkModule.h"
@@ -135,8 +137,8 @@ void UKiFiveHumanoidRetargetAsset::BuildPoseFromAnimationData(float DeltaTime, c
 	}
 
 	const FBoneContainer& BoneContainer = OutPose.GetBoneContainer();
-	const FReferenceSkeleton& RefSkeleton = BoneContainer.GetReferenceSkeleton();  // [U]
-	const TArray<FTransform>& RefPose = RefSkeleton.GetRefBonePose();                // [U]
+	const FReferenceSkeleton& RefSkeleton = BoneContainer.GetReferenceSkeleton();
+	const TArray<FTransform>& RefPose = RefSkeleton.GetRefBonePose();
 	const int32 NumTarget = RefSkeleton.GetNum();
 	if (NumTarget == 0 || RefPose.Num() != NumTarget)
 	{

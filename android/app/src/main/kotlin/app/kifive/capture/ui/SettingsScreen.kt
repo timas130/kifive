@@ -168,7 +168,7 @@ fun SettingsScreen(controller: CaptureController, onBack: () -> Unit) {
             controller.updateSettings { it.copy(perfMode = v) }
         }
         NumberSetting("Detector interval (frames)", s.detectorInterval, 1..1000) { v -> controller.updateSettings { it.copy(detectorInterval = v) } }
-        SwitchSetting("Run the model when not tracking (keypoint preview)", s.localPreview) { v ->
+        SwitchSetting("Run the model outside track mode (keypoints in the previews)", s.localPreview) { v ->
             controller.updateSettings { it.copy(localPreview = v) }
         }
 

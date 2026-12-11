@@ -476,4 +476,61 @@ class Pose2dFixtureTest {
         assertArrayEquals(doubleArrayOf(0.0, 0.0, (w - 1).toDouble(), (h - 1).toDouble()), r2.bbox, 1e-9)
         assertEquals(240.0 - 1, r2.box!!.w, 1e-9) // upright width = image height - 1 at 90 deg
     }
+
+    @Test
+    fun emptySceneDetectorRateLimit() {
+        val empty = DetectorOutput(FloatArray(10), LongArray(2), 2)
+        val det = fx["detector"].m()
+        val person = detOut(det["dets"].l(), det["labels"].l())
+        var out = empty
+        val runner = object : ModelRunner {
+            var detCalls = 0
+            override val meta = this@Pose2dFixtureTest.meta
+            override val hasDetector = true
+            override val backend = "fake"
+            private val sx = TestFiles.floats("pose2d/simcc_x.f32")
+            private val sy = TestFiles.floats("pose2d/simcc_y.f32")
+            override fun runPose(input: FloatArray, outX: FloatArray, outY: FloatArray) {
+                System.arraycopy(sx, 0, outX, 0, sx.size)
+                System.arraycopy(sy, 0, outY, 0, sy.size)
+            }
+
+            override fun runDetector(input: FloatArray): DetectorOutput {
+                detCalls++
+                return out
+            }
+        }
+        var nowMs = 0L
+        val pipe = TopDownPipeline(runner, PipelineConfig(emptySceneDetectorMs = 250), clockNs = { nowMs * 1_000_000L })
+        val src = YuvSource(YuvPlanes.i420(i420, w, h))
+        // 60 fps on an empty scene for one second: the detector runs every 250 ms, not 60 times
+        val results = (0 until 60).map { i ->
+            nowMs = i * 1000L / 60
+            pipe.process(src, upright)
+        }
+        assertEquals(4, runner.detCalls)
+        assertTrue(results.none { it.person })
+        assertEquals(listOf(0, 15, 30, 45), results.indices.filter { results[it].detRan })
+        // somebody walks in: found by the next detector run, then tracked without the detector
+        out = person
+        nowMs = 1000
+        assertTrue(pipe.process(src, upright).person)
+        assertEquals(5, runner.detCalls)
+        nowMs = 1017
+        val tracked = pipe.process(src, upright)
+        assertTrue(tracked.person)
+        assertFalse(tracked.detRan)
+        // after a reset (e.g. a processing pause) the detector runs at once
+        out = empty
+        pipe.reset()
+        pipe.process(src, upright)
+        pipe.reset()
+        pipe.process(src, upright)
+        assertEquals(7, runner.detCalls)
+        // the default config keeps the reference behaviour: a detector run on every empty frame
+        val ref = FakeRunner(meta, empty, null, null)
+        val p2 = TopDownPipeline(ref)
+        repeat(5) { p2.process(src, upright) }
+        assertEquals(5, ref.detCalls)
+    }
 }

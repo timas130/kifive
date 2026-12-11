@@ -1,8 +1,10 @@
 // SKiFiveLiveLinkSourcePanel.cpp
 //
-// Slate usage follows docs/research/ue-livelink.md section 8 (SNumericEntryBox<int32> with
-// Value/OnValueCommitted lambdas, SEditableTextBox, SButton). Those widget details are flagged [U] in
-// the research (compiled-from-memory, matching mocopi/VMCLiveLink usage).
+// Slate usage follows docs/research/ue-livelink.md section 8. The widget arguments used here
+// (SNumericEntryBox<int32> AllowSpin / MinValue / MaxValue / Value / OnValueChanged / OnValueCommitted,
+// SEditableTextBox Text / OnTextChanged / OnTextCommitted, STextBlock AutoWrapText, SButton Text /
+// OnClicked, SBox MinDesiredWidth, FText::AsNumber(int32, ...)) were checked against the 5.5 and 5.7
+// engine headers.
 #include "SKiFiveLiveLinkSourcePanel.h"
 
 #include "ILiveLinkSource.h"

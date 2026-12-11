@@ -44,6 +44,12 @@ data class PipelineConfig(
     val replaceIou: Double = 0.5,
     /** Parabolic sub-bin SimCC refinement. */
     val refine: Boolean = true,
+    /**
+     * While nobody is tracked and the last detector run found nobody, the detector runs at most
+     * once per this many ms (0 = on every such frame, the reference behaviour); the frames in
+     * between are reported without a person. Saves the CPU detector on an empty scene.
+     */
+    val emptySceneDetectorMs: Long = 0,
 )
 
 /** Everything the phone puts into a FRAME packet, plus intermediates for the UI and tests. */
@@ -109,6 +115,8 @@ class TopDownPipeline(
     private var prevKpts: DoubleArray? = null
     private var lastBox: PersonBox? = null
     private var sinceDet = 0
+    /** [clockNs] of the last detector run that found nobody while nobody was tracked, or null. */
+    private var emptyDetNs: Long? = null
 
     init {
         this.config = config
@@ -142,6 +150,7 @@ class TopDownPipeline(
         prevKpts = null
         lastBox = null
         sinceDet = config.detectorInterval
+        emptyDetNs = null
     }
 
     /** The pose model input of the last processed frame (NCHW floats). */
@@ -222,7 +231,11 @@ class TopDownPipeline(
         var detMs = 0.0
         var box: PersonBox? = tracked
         if (tracked == null || sinceDet >= config.detectorInterval) {
-            if (runner.hasDetector && meta.det != null) {
+            val hasDetector = runner.hasDetector && meta.det != null
+            val lastEmpty = emptyDetNs
+            val emptySceneWait = tracked == null && lastEmpty != null &&
+                t0 - lastEmpty < config.emptySceneDetectorMs * 1_000_000L
+            if (hasDetector && !emptySceneWait) {
                 val td = clockNs()
                 val cands = detect(src, theta)
                 detMs = (clockNs() - td) / 1e6
@@ -232,10 +245,11 @@ class TopDownPipeline(
                 val best = if (i != null) cands[i].box else null
                 if (tracked == null) {
                     box = best
+                    emptyDetNs = if (best == null) td else null
                 } else if (best != null && Geometry.iou(best.bounds(), tracked.bounds()) < config.replaceIou) {
                     box = best
                 }
-            } else if (tracked == null) {
+            } else if (tracked == null && !hasDetector) {
                 // No detector: the whole (upright) image is the person box.
                 val w1 = (src.width - 1).toDouble()
                 val h1 = (src.height - 1).toDouble()

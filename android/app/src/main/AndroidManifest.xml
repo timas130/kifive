@@ -14,6 +14,8 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <!-- WifiManager.MulticastLock while listening for hub beacons (UDP broadcast 39501) -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- WIFI_MODE_FULL_LOW_LATENCY Wi-Fi lock while a hub is targeted (no power-save delay on pings) -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- API 37 (Android 17) runtime permission for traffic to local-network devices (the hub);
          requested together with CAMERA on API 37+. Ignored by older releases. -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />

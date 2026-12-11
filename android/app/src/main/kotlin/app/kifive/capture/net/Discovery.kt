@@ -73,6 +73,12 @@ class Discovery(context: Context, private val onChange: (List<DiscoveredHub>) ->
 
     val isRunning: Boolean get() = running
 
+    /** Close the listening socket; the loop opens a new one (on the network the process is bound to now). */
+    @Synchronized
+    fun resetSocket() {
+        socket?.close()
+    }
+
     private fun loop() {
         val buf = ByteArray(Kfv1.MAX_DATAGRAM)
         while (running) {
@@ -109,7 +115,7 @@ class Discovery(context: Context, private val onChange: (List<DiscoveredHub>) ->
                     }
                 }
             } catch (e: IOException) {
-                if (running) Log.w(TAG, "discovery receive failed: ${e.message}")
+                if (running && !s.isClosed) Log.w(TAG, "discovery receive failed: ${e.message}")
             } finally {
                 s.close()
             }

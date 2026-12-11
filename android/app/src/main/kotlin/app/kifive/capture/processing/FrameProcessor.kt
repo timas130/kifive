@@ -16,6 +16,8 @@ import app.kifive.capture.core.pose.ModelRunner
 import app.kifive.capture.core.pose.PipelineConfig
 import app.kifive.capture.core.pose.TopDownPipeline
 import app.kifive.capture.core.protocol.Kfv1
+import app.kifive.capture.core.sync.CalibSlotPicker
+import app.kifive.capture.core.sync.SensorClock
 import app.kifive.capture.net.JpegUploader
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -38,6 +40,12 @@ data class FrameConfig(
     val uploadUrl: String?,
     val timestampRealtime: Boolean,
     val detectorInterval: Int,
+    /** Nominal camera frame period (calibration slot tolerance = half of it). */
+    val framePeriodNs: Long,
+    /** [app.kifive.capture.core.pose.PipelineConfig.emptySceneDetectorMs]. */
+    val emptySceneDetectorMs: Long,
+    /** Minimum time between model runs (0 = every frame; raised when the phone is hot). */
+    val minModelIntervalMs: Long,
 )
 
 /** Keypoints for the on-screen overlay (raw image pixel coordinates). */
@@ -82,6 +90,8 @@ class FrameProcessor(private val host: Host, private val uploader: JpegUploader)
         fun frameConfig(): FrameConfig
         fun uprightDeg(): Double
         fun metaCache(): FrameMetaCache?
+        /** [app.kifive.capture.core.sync.HubTimeEstimator.offsetNs] of the hub link, null before its first ping. */
+        fun hubClockOffsetNs(): Long?
         fun send(data: ByteArray, len: Int): Boolean
         fun onOverlay(frame: OverlayFrame?)
         fun onStats(stats: ProcStats)
@@ -104,6 +114,8 @@ class FrameProcessor(private val host: Host, private val uploader: JpegUploader)
 
     private var pipeline: TopDownPipeline? = null
     private val snapshot = AtomicBoolean(false)
+    private val sensorClock = SensorClock(SystemClock::elapsedRealtimeNanos, System::nanoTime)
+    private val calibSlots = CalibSlotPicker()
     private var frameSeq = 0L
     private var frameBuf = ByteArray(Kfv1.frameSize(133))
 
@@ -241,7 +253,9 @@ class FrameProcessor(private val host: Host, private val uploader: JpegUploader)
 
     private fun process(img: Image) {
         val cfg = host.frameConfig()
+        // the metadata cache is keyed by the raw SENSOR_TIMESTAMP; the hub gets the phone clock
         val ts = img.timestamp
+        val stamp = sensorClock.toRealtime(ts, cfg.timestampRealtime)
         val w = img.width
         val h = img.height
         val p = img.planes
@@ -249,15 +263,20 @@ class FrameProcessor(private val host: Host, private val uploader: JpegUploader)
             w, h, p[0].buffer, p[0].rowStride, p[1].buffer, p[2].buffer, p[1].rowStride, p[1].pixelStride, p[0].pixelStride,
         )
         val meta = host.metaCache()?.lookup(ts)
-        val info = CaptureInfo(ts, meta?.exposureNs ?: 0L, meta?.rollingSkewNs ?: 0L, w, h, cfg.timestampRealtime)
+        val info = CaptureInfo(
+            stamp.tsNs, meta?.exposureNs ?: 0L, meta?.rollingSkewNs ?: 0L, w, h, cfg.timestampRealtime, stamp.converted,
+        )
 
         maybeUpload(cfg, planes, info)
 
         val pipe = pipeline
+        val nowMs = SystemClock.elapsedRealtime()
         if (cfg.runModel && pipe != null) {
-            if (pipe.config.detectorInterval != cfg.detectorInterval) pipe.config = pipe.config.copy(detectorInterval = cfg.detectorInterval)
+            if (nowMs - lastModelMs < cfg.minModelIntervalMs) return
+            if (pipe.config.detectorInterval != cfg.detectorInterval || pipe.config.emptySceneDetectorMs != cfg.emptySceneDetectorMs) {
+                pipe.config = pipe.config.copy(detectorInterval = cfg.detectorInterval, emptySceneDetectorMs = cfg.emptySceneDetectorMs)
+            }
             // the tracker box is only valid for consecutive frames: after a pause, detect again
-            val nowMs = SystemClock.elapsedRealtime()
             if (nowMs - lastModelMs > 500) pipe.reset()
             lastModelMs = nowMs
             val res = try {
@@ -300,9 +319,22 @@ class FrameProcessor(private val host: Host, private val uploader: JpegUploader)
     private fun maybeUpload(cfg: FrameConfig, planes: YuvPlanes, info: CaptureInfo) {
         val url = cfg.uploadUrl ?: return
         val now = SystemClock.elapsedRealtime()
+        var slot: Long? = null
         val kind = when {
             snapshot.get() -> JpegUploader.Kind.SNAPSHOT
-            cfg.mode == PhoneMode.CALIBRATE && cfg.calibIntervalMs > 0 && now - lastCalibMs >= cfg.calibIntervalMs -> JpegUploader.Kind.CALIB
+            cfg.mode == PhoneMode.CALIBRATE && cfg.calibIntervalMs > 0 -> {
+                val off = host.hubClockOffsetNs()
+                if (off != null) {
+                    // synchronised with the other phones: the frame of each hub-time slot; a slot
+                    // whose frame cannot be uploaded (uploader busy) is skipped, never retried
+                    val k = calibSlots.pick(info.effectiveTsNs, off, cfg.calibIntervalMs * 1_000_000L, cfg.framePeriodNs) ?: return
+                    calibSlots.consume(k)
+                    slot = k
+                } else if (now - lastCalibMs < cfg.calibIntervalMs) {
+                    return // before the hub's first ping: free-running timer, no slot
+                }
+                JpegUploader.Kind.CALIB
+            }
             cfg.previewIntervalMs > 0 && (cfg.mode == PhoneMode.PREVIEW || cfg.mode == PhoneMode.TRACK) &&
                 now - lastPreviewMs >= cfg.previewIntervalMs -> JpegUploader.Kind.PREVIEW
             else -> return
@@ -331,7 +363,10 @@ class FrameProcessor(private val host: Host, private val uploader: JpegUploader)
                 oh = sz[1]
             }
         }
-        val job = JpegUploader.Job(url, buf, ow, oh, cfg.jpegQuality, kind, info.captureTsNs, info.exposureNs, info.rollingSkewNs, frameSeq)
+        val job = JpegUploader.Job(
+            url, buf, ow, oh, cfg.jpegQuality, kind, info.captureTsNs, info.exposureNs, info.rollingSkewNs, frameSeq,
+            slot,
+        )
         if (uploader.submit(job)) {
             when (kind) {
                 JpegUploader.Kind.SNAPSHOT -> snapshot.set(false)

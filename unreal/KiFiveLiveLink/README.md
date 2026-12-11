@@ -35,7 +35,8 @@ plugin, which it enables automatically.
 
 Tested here: only the engine-independent core (see "Tests" below). The Unreal glue targets the
 UE 5.5 / 5.6 / 5.7 APIs documented in `docs/research/ue-livelink.md`, with `!UE_VERSION_OLDER_THAN`
-guards for version differences.
+guards for version differences; the signatures it uses were checked against the 5.5, 5.6 and 5.7
+engine source, but the plugin has not been compiled with Unreal Build Tool or run in the editor yet.
 
 ## Add the source
 
@@ -61,7 +62,14 @@ separators, unknown keys ignored; `39600`, `0.0.0.0` and `0.0.0.0:39600` are acc
 
 **Packaged games / Blueprint.** Call **Add KiFive Live Link Source** (category *KiFive | Live Link*,
 inputs `Port`, `Bind Address`) e.g. in BeginPlay; it returns a Live Link source handle you can pass to
-Live Link's *Remove Source*.
+Live Link's *Remove Source* or *Is Source Still Valid*. Calling it again is safe: Live Link keeps its
+sources until they are removed (also across PIE sessions and level loads), so if a KiFive source on
+the same port and bind address already exists - from an earlier call, the **+ Source** menu or a
+preset - the node adds nothing and returns that source's handle. A source that was removed, or moved
+to another port in its settings, does not count. Because every caller then shares one source,
+*Remove Source* on the handle removes it for all of them. Call it in EndPlay only if the port should be
+freed when play ends; the next BeginPlay then adds a fresh source, which binds the port once the
+removed one has released it (it retries every 2 s).
 
 ## Drive a character
 
@@ -136,7 +144,7 @@ ARKit pose-asset setups work unchanged:
 | Symptom | Check |
 |---|---|
 | Status `Waiting for data on 0.0.0.0:39600` | Is the hub running with the Live Link output on? Same port on both sides? Hub host set to this PC's IP when they are different machines? Windows firewall: allow inbound UDP 39600 for UnrealEditor.exe (the first-run firewall prompt may have been dismissed; it must allow *Private* networks). |
-| Status `Socket error: cannot bind ...` | Another program or a second KiFive source uses the port. Remove the duplicate source or pick another port in the source settings (the source retries every 2 s). |
+| Status `Socket error: cannot bind ...` | Another program or a second KiFive source uses the port (the *Add KiFive Live Link Source* node never adds a second source on the same endpoint, but the **+ Source** menu does). Remove the duplicate source or pick another port in the source settings (the source retries every 2 s). |
 | Status `Receiving invalid data (not KFLL?)` | Something else sends to this port, e.g. the VMC output (39539) or a phone stream (39500) pointed at the Live Link port. The tooltip (UE 5.6+) and the log (`LogKiFiveLiveLink`) show the decode error. |
 | `Connected, waiting for frames` | STATIC packets arrive but no frames: the hub is not tracking (no calibration or no person in view). |
 | Subject missing / yellow | Subjects appear after the first STATIC (<= 1 s) and turn yellow when no frame arrived for 0.5 s (Live Link setting). Subject names are configurable on the hub (defaults `KiFive`, `KiFive_Face`); the Live Link Pose node must use the same name. A subject removed by hand in the Live Link window comes back only when the source is re-created, the hub changes its layout, or the hub stops for longer than the subject timeout. |
@@ -161,7 +169,8 @@ ctest --test-dir build/kifive-ue-tests --output-on-failure
   flip, hostile length fields, random garbage, structured random packets) under AddressSanitizer +
   UndefinedBehaviorSanitizer.
 * `KiFiveSubjectRegistry` - static push policy, frame dropping, timeouts, rate, status text.
-* `KiFiveConnection` - ConnectionString parsing.
+* `KiFiveConnection` - ConnectionString parsing, endpoint comparison, and the rule by which *Add
+  KiFive Live Link Source* reuses an existing source instead of adding a duplicate.
 * `KiFiveMath`, `KiFiveSkeleton` - quaternion/transform math, SPEC 2.1 conversions, SPEC 8 skeleton.
 * `KiFiveRetarget` - (a) identical skeleton reproduces the input, (b) an A-posed, re-axed, re-faced,
   renamed target reaches the T-pose at KiFive rest, (c) rotation equivariance conjugated by the facing,
