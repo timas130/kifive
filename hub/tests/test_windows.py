@@ -19,6 +19,7 @@ import inspect
 import re
 import selectors
 import socket
+import sys
 import time
 import types
 from pathlib import Path
@@ -37,6 +38,12 @@ from kifive_hub.net.phone import PhoneClient
 from kifive_hub.net.udp import SIO_UDP_CONNRESET, SIO_UDP_NETRESET, UdpHub, make_udp_socket
 
 TICK_NS = 15_625_000                 # Windows default system timer period
+
+# The metronome thread only runs on Windows. Its timing is still checked here on Linux, but not on
+# macOS: on macOS CI runners short sleeps in a background thread overshoot by up to ~120 ms (timer
+# coalescing), so the emulated Windows timing says nothing about the hub there. The hub on macOS
+# paces its tick with asyncio (covered by the app and integration tests).
+METRONOME_TIMING = sys.platform != "darwin"
 
 
 # ============================================================================================ clock
@@ -101,6 +108,9 @@ def test_metronome_holds_60_hz_where_asyncio_timers_wake_on_the_15_6_ms_tick(tmp
     assert np.median(late_async) > 3.0 and d_async.max() > 28.0
     # the metronome thread: 16.7 ms apart, on time, strictly increasing tick times
     d, late = _run_ticks(app, use_metronome=True)
+    assert len(d) > 0 and np.all(d > 0)
+    if not METRONOME_TIMING:
+        pytest.skip("metronome timing: Windows-only thread, macOS coalesces its sleeps")
     print(f"\nasyncio pacing: late p50 {np.median(late_async):.1f} ms, interval max {d_async.max():.1f} ms; "
           f"metronome: late p99 {np.percentile(late, 99):.2f} ms, intervals {np.percentile(d, 1):.2f}.."
           f"{np.percentile(d, 99):.2f} ms")
@@ -184,7 +194,9 @@ async def test_hub_in_windows_mode(windows, tmp_path: Path) -> None:
     try:
         assert ("winmm", "timeBeginPeriod", 1) in windows
         await asyncio.sleep(0.6)
-        assert app._metronome is not None and 30 <= app.ticks <= 40
+        assert app._metronome is not None and app.ticks > 0
+        if METRONOME_TIMING:
+            assert 30 <= app.ticks <= 40
         assert sum(1 for c in windows if c[1] == "WSAIoctl" and c[3] == SIO_UDP_CONNRESET) == 2   # hub + phone
     finally:
         await phone.stop()
